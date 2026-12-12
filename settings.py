@@ -1,7 +1,7 @@
 """Settings, API key and the models Strata has run configs for. Standard library only."""
 import glob, ipaddress, json, math, os, re, secrets, threading, time, zlib
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("STRATA_TRAY_DATA") or os.path.join(HERE, "data")
 SETTINGS = os.path.join(DATA, "settings.json")
@@ -221,10 +221,37 @@ def config_key(path):
 
 
 # ---- Strata's folder -------------------------------------------------------------------------------------------
-def strata_root(strata_cmd):
-    """The Strata Terminal folder (the one with strata.py), as strata.cmd finds it."""
+def launcher_root(strata_cmd):
+    """The folder strata.cmd starts from (the one with strata.py), as strata.cmd finds it."""
     here = os.path.dirname(os.path.abspath(strata_cmd))
     return here if os.path.exists(os.path.join(here, "strata.py")) else os.path.dirname(here)
+
+
+def _version_key(text):
+    """"0.1.79" -> (0, 1, 79, 0, 1); a pre-release ("0.2.2-rc1") sorts below its release. None if it is not a version."""
+    m = re.fullmatch(r"(\d+(?:\.\d+){1,3})(-[0-9A-Za-z.]+)?", text.strip())
+    return m and tuple(([int(n) for n in m[1].split(".")] + [0, 0])[:4]) + (0 if m[2] else 1,)
+
+
+def strata_root(strata_cmd):
+    """The folder of the Strata that really runs. `strata update` leaves the launcher's folder as it is: it puts the
+    new version in components\\control\\<version>, names it in active.json, and from then on the old one hands every
+    command over to it (strata_cli/handover.py; the same conditions here)."""
+    root, env = launcher_root(strata_cmd), os.environ
+    if env.get("STRATA_HANDOVER") or env.get("STRATA_NO_HANDOVER") or os.path.exists(os.path.join(root, ".git")):
+        return root
+    control = os.path.join(env.get("STRATA_COMPONENTS_DIR") or
+                           os.path.join(env.get("LOCALAPPDATA", ""), "Strata", "components"), "control")
+    try:
+        name = read_config(os.path.join(control, "active.json")).get("folder")
+        if not isinstance(name, str) or not re.fullmatch(r"[\w.+-]+", name) or name in (".", ".."):
+            return root
+        new = os.path.join(control, name)
+        have, want = (_version_key(_read(os.path.join(r, "VERSION"))) for r in (root, new))
+    except (OSError, ValueError, AttributeError):
+        return root
+    whole = all(os.path.exists(os.path.join(new, *f)) for f in (("python", "python.exe"), ("strata.py",), ("strata_control",)))
+    return new if have and want and want > have and whole else root
 
 
 def strata_version(strata_cmd):

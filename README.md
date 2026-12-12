@@ -147,7 +147,7 @@ For both:
 
 - the app asks first, keeps a copy (`<file>.strata-tray.orig`) and removes the fix with one click;
 - if your Strata version already has its own, or that code changed, it does nothing;
-- `strata update` replaces the files: the app puts the fixes you applied with it back the next time it starts a
+- `strata update` brings a new version without them: the app puts the fixes you applied with it back the next time it starts a
   model, and says so if it cannot. Remove a fix in the Status window to stop that.
 
 Also from a console: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert ram_budget`.

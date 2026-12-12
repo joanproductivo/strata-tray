@@ -211,7 +211,7 @@ def strata(strata_cmd, *args):
     env.pop("STRATA_API_KEY", None)
     bundled = os.path.join(root, "python", "python.exe")
     venv = os.path.join(root, ".venv", "Scripts", "python.exe")
-    if env.get("STRATA_PYTHON"):
+    if env.get("STRATA_PYTHON") and root == S.launcher_root(strata_cmd):
         py = [env["STRATA_PYTHON"]]             # always wins, like in strata.cmd: if it does not exist, it fails
     elif os.path.exists(bundled):
         py = [bundled]
@@ -296,7 +296,8 @@ def is_strata(cmd, strata_cmd):
     if not strata_cmd or not os.path.exists(strata_cmd):
         return False
     root = S.strata_root(strata_cmd)            # \\current is a link to the version's folder: both count
-    roots = {os.path.normcase(os.path.join(r, "")) for r in (root, os.path.realpath(root))}
+    old = S.launcher_root(strata_cmd)           # (a server from before a Strata update runs from there)
+    roots = {os.path.normcase(os.path.join(r, "")) for r in (root, os.path.realpath(root), old, os.path.realpath(old))}
     return any(os.path.normcase(os.path.normpath(a)).startswith(tuple(roots)) for a in args[:3] if os.path.isabs(a))
 
 

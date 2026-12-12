@@ -152,7 +152,7 @@ Para los dos:
 
 - la app pregunta antes, guarda una copia (`<fichero>.strata-tray.orig`) y quita el arreglo con un clic;
 - si tu versión de Strata ya trae el suyo, o ese código cambió, no hace nada;
-- `strata update` sustituye los ficheros: la app repone los arreglos que aplicaste con ella la próxima vez que
+- `strata update` trae una versión nueva sin ellos: la app repone los arreglos que aplicaste con ella la próxima vez que
   arranca un modelo, y avisa si no puede. Para que deje de hacerlo, quita el arreglo en la ventana Estado.
 
 También desde una consola: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert

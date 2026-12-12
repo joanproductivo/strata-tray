@@ -3,6 +3,7 @@ import atexit, os, shutil, tempfile
 DATA = tempfile.mkdtemp(prefix="strata-tray-test-")       # never the app's own data folder
 atexit.register(shutil.rmtree, DATA, True)
 os.environ.setdefault("STRATA_TRAY_DATA", DATA)
+os.environ["STRATA_COMPONENTS_DIR"] = DATA                 # nor the Strata installed on this PC
 
 import http.server, json, socket, subprocess, sys, threading, time, unittest, warnings
 from unittest import mock

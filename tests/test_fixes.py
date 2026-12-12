@@ -3,9 +3,12 @@ import atexit, os, shutil, tempfile
 DATA = tempfile.mkdtemp(prefix="strata-tray-test-")       # never the app's own data folder
 atexit.register(shutil.rmtree, DATA, True)
 os.environ.setdefault("STRATA_TRAY_DATA", DATA)
+os.environ["STRATA_COMPONENTS_DIR"] = DATA                 # nor the Strata installed on this PC
 
 import unittest
+from unittest import mock
 
+import engine
 import fixes
 import settings as S
 
@@ -82,6 +85,38 @@ class Fixes(unittest.TestCase):
         own = FAMILY.replace('"--model": 1', '"--model": 1, "--ram-budget-mib": 1')
         self.assertEqual(fixes.status(tree(family=own), "ram_budget"), "not_needed")
         self.assertEqual(fixes.status(tree(family="X = 1\n"), "ram_budget"), "unknown")
+
+    def test_an_update_beside_the_launcher(self):
+        """`strata update` leaves the launcher's folder alone and the old version hands over to the new one."""
+        cmd, comp = tree(), tempfile.mkdtemp(dir=DATA)
+        old = S.launcher_root(cmd)
+        control = os.path.join(comp, "control")
+        new = os.path.join(control, "0.1.79")
+        shutil.copytree(old, new)
+        os.makedirs(os.path.join(new, "python"))
+        for path, text in ((cmd, ""), (os.path.join(old, "VERSION"), "0.1.78\n"), (os.path.join(new, "VERSION"), "0.1.79\n"),
+                           (os.path.join(new, "python", "python.exe"), ""),
+                           (os.path.join(control, "active.json"), '{"folder": "0.1.79"}')):
+            S.write_text(path, text)
+        self.assertTrue(fixes.apply(cmd, "ram_budget"))
+        with mock.patch.dict(os.environ, {"STRATA_COMPONENTS_DIR": comp}):
+            self.assertEqual((S.strata_root(cmd), S.strata_version(cmd)), (new, "0.1.79"))
+            self.assertEqual(fixes.put_back({"strata_cmd": cmd, "fixes": ["ram_budget"]}), [("ram_budget", "applied")])
+            self.assertIn(fixes.ADDED, fixes._read(os.path.join(new, "strata_control", "qwen4_family.py")))
+            line = engine.strata(cmd, "serve")[0]
+            self.assertEqual(line[:2], [os.path.join(new, "python", "python.exe"), os.path.join(new, "strata.py")])
+            for folder in (old, new):                       # the server of before the update is still Strata
+                self.assertTrue(engine.is_strata('"%s"' % os.path.join(folder, "python", "python.exe"), cmd))
+            for bad in ('{"folder": "..\\\\0.1.79"}', '{"folder": 3}', "{", '{"folder": "0.1.80"}'):
+                S.write_text(os.path.join(control, "active.json"), bad)
+                self.assertEqual(S.strata_root(cmd), old)
+            S.write_text(os.path.join(control, "active.json"), '{"folder": "0.1.79"}')
+            S.write_text(os.path.join(old, "VERSION"), "0.1.79")                    # never an equal or older one
+            self.assertEqual(S.strata_root(cmd), old)
+            S.write_text(os.path.join(old, "VERSION"), "0.1.9")                     # 9 < 79: numbers, not text
+            self.assertEqual(S.strata_root(cmd), new)
+            os.remove(os.path.join(new, "python", "python.exe"))                    # not whole: Strata runs the old one
+            self.assertEqual(S.strata_root(cmd), old)
 
     def test_an_update_gets_the_chosen_fixes_back(self):
         S.save(dict(S.DEFAULTS, strata_cmd=tree()))

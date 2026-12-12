@@ -10,7 +10,7 @@ ram_budget  The Qwen4 engine takes `--ram-budget-mib` (how much RAM it may pin f
             start ("could not pin RAM"). The fix adds it to that list; it does nothing without the flag in the run
             config ("user_args").
 
-Strata's own updates replace these files. The app puts back the fixes that were applied with it (the "fixes"
+Strata's own updates bring a new version without them. The app puts back the fixes that were applied with it (the "fixes"
 setting) the next time it starts a model.
 
 Usage: python fixes.py [status | apply NAME | revert NAME]       NAME: wrap_up or ram_budget
