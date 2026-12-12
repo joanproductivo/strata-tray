@@ -7,8 +7,9 @@ The proxy remembers each answer as the engine generated it and, when that turn c
 back as it was before passing the request on. The client still sees what it was sent.
 
 Also:
-  * GET /v1/models lists every profile of the app; a request whose "model" is a profile id loads that profile
-    first (it waits for the requests in flight). Any other model name is served by the loaded model.
+  * GET /v1/models lists the models of the app's menu by the name the person gave them; a request for another one
+    loads it first (it waits for the requests in flight), with the context chosen in the app. Any other model name
+    is served by the loaded model.
   * In a streamed answer, a ": keep-alive" comment goes out whenever nothing else has for a few seconds (a long
     prompt, a long tool call that is held back), so clients do not drop the connection.
   * When the client goes away, the connection to Strata is cut, so it does not generate for nobody.
@@ -47,7 +48,7 @@ def log(text):
 
 
 class Switcher:
-    """A request for another profile waits for the requests in flight and switches; meanwhile new ones wait."""
+    """A request for another model waits for the requests in flight and switches; meanwhile new ones wait."""
     WAIT_IN_FLIGHT_S = 900
 
     def __init__(self):
@@ -55,13 +56,13 @@ class Switcher:
         self.active = 0
         self.switching = False
 
-    def enter(self, pid):
-        """pid: profile asked for, or None. Returns (ok, message)."""
+    def enter(self, model):
+        """model: id of the model asked for, or None. Returns (ok, message)."""
         with self.c:
             while self.switching:
                 self.c.wait()
             s = S.load()
-            needed = bool(pid) and (s.get("active") != pid or not engine.port_open(s["listen"], s["port"]))
+            needed = bool(model) and (s.get("active") != model or not engine.port_open(s["listen"], s["port"]))
             if not needed:
                 self.active += 1
                 return True, ""
@@ -71,10 +72,10 @@ class Switcher:
                 self.c.wait(5)
         t0, old = time.time(), s.get("active")
         try:
-            ok, msg = engine.switch_profile(pid)
+            ok, msg = engine.switch({"active": model})
         except Exception as e:
             ok, msg = False, repr(e)
-        log("model switch %s -> %s: %s, %s (%.0f s)" % (old, pid, ok, msg, time.time() - t0))
+        log("model switch %s -> %s: %s, %s (%.0f s)" % (old, model, ok, msg, time.time() - t0))
         with self.c:
             self.switching = False
             if ok:
@@ -291,8 +292,8 @@ def make_handler(px):
                 return self._refuse()
             s = S.load()
             alive = engine.port_open(s["listen"], s["port"])
-            data = [{"id": pid, "object": "model", "created": 0, "owned_by": "strata-tray",
-                     "loaded": alive and pid == s.get("active")} for pid in s.get("profiles") or []]
+            data = [{"id": S.name_of(s, m), "object": "model", "created": 0, "owned_by": "strata-tray",
+                     "loaded": alive and m == s.get("active")} for m in s.get("models") or []]
             data.sort(key=lambda m: not m["loaded"])          # the loaded one first (some apps take the first)
             return self._json(200, {"object": "list", "data": data})
 
@@ -307,19 +308,18 @@ def make_handler(px):
                 req = json.loads(body.decode("utf-8"))
             except ValueError:
                 return self._pass(body)
-            pid, s = None, S.load()
+            model, s = None, S.load()
             # The key was right (_body). With no key at all (a server for this PC only), a web page could still post
             # here: requests that come from a browser page (Origin) do not switch.
             if isinstance(req, dict) and (S.read_key(s) or not self.headers.get("Origin")):
-                ids = {p.lower(): p for p in s.get("profiles") or []}
-                if str(req.get("model") or "").strip().lower() in ids:
-                    pid = ids[str(req["model"]).strip().lower()]
+                model = S.model_named(s, req.get("model"))
+                if model:
                     # Strata answers 404 to a name of its catalog that is not the loaded model: send the real name
-                    req["model"] = S.read_config(S.config_path(s, pid)).get("model_name") or req["model"]
+                    req["model"] = S.strata_name(s, model) or req["model"]
                     body = dumps(req)
-            ok, msg = px.switcher.enter(pid)
+            ok, msg = px.switcher.enter(model)
             if not ok:
-                return self._json(503, {"error": {"message": "could not load %s: %s" % (pid, msg),
+                return self._json(503, {"error": {"message": "could not load %s: %s" % (model, msg),
                                                   "type": "model_switch_failed"}})
             try:
                 if not path.endswith("/chat/completions") or not isinstance(req, dict):

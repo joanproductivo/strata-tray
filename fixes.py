@@ -1,18 +1,27 @@
-"""Optional local fix for Strata: the reasoning wrap-up of Qwen4-family models.
+"""Optional local fixes for Strata (both for Qwen4-family models). Each one changes one line of one file of Strata:
 
-When a request hits the thinking budget (reasoning_budget_tokens), Strata closes the thinking with
-"...answer.\\n</think>\\n\\n". The Qwen4 chat template writes past turns as "<think>R</think>C" with no line breaks,
-so the next turn no longer matches what the engine has in memory and the whole conversation is read again. The fix
-uses "...answer.</think>" for Qwen4, as proposed upstream (Niko1221/Strata pull request #8562, not merged when this
-was written). Strata's own updates replace server.py: run it again after `strata update`, then restart the model.
+wrap_up     When a request hits the thinking budget (reasoning_budget_tokens), Strata closes the thinking with
+            "...answer.\\n</think>\\n\\n". The Qwen4 chat template writes past turns as "<think>R</think>C" with no
+            line breaks, so the next turn no longer matches what the engine has in memory and the whole conversation
+            is read again. The fix uses "...answer.</think>" for Qwen4, as proposed upstream (Niko1221/Strata pull
+            request #8562, not merged when this was written).
+ram_budget  The Qwen4 engine takes `--ram-budget-mib` (how much RAM it may pin for the model), but `strata serve`
+            leaves it out because it is not in its list of flags. On a PC with little RAM the engine may then not
+            start ("could not pin RAM"). The fix adds it to that list; it does nothing without the flag in the run
+            config ("user_args").
 
-Usage: python fixes.py status|apply|revert [path\\to\\strata.cmd]   (default: the one in the app's settings)
+Strata's own updates replace these files. The app puts back the fixes that were applied with it (the "fixes"
+setting) the next time it starts a model.
+
+Usage: python fixes.py [status | apply NAME | revert NAME]       NAME: wrap_up or ram_budget
 """
 import os, shutil, sys
 
-import engine
 import settings as S
 
+NAMES = ("wrap_up", "ram_budget")
+
+# ---- wrap_up
 ORIGINAL = 'text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")'
 PATCHED = [
     '# strata-tray fix (as Niko1221/Strata #8562): Qwen4 writes its history "<think>R</think>C" with no line breaks;',
@@ -24,9 +33,16 @@ PATCHED = [
 SIGNATURE = 'time to give my answer." + self.think_end if self.family == "qwen4"'   # this fix, or an earlier copy
 UPSTREAM = ("qwen4_dialect.REASONING_WRAP_UP", "wrap_up_text")                    # Strata's own fix
 
+# ---- ram_budget
+ANCHOR = 'STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1'
+ADDED = 'STRATA_SERVE_FLAGS["--ram-budget-mib"] = 1'
+ADDED_WHY = "# strata-tray fix: without this line `strata serve` leaves out --ram-budget-mib"
 
-def server_py(strata_cmd):
-    return os.path.join(engine.strata_root(strata_cmd), "serve", "server.py")
+
+def target(strata_cmd, name):
+    """The file of Strata that the fix changes."""
+    where = ("serve", "server.py") if name == "wrap_up" else ("strata_control", "qwen4_family.py")
+    return os.path.join(S.strata_root(strata_cmd), *where)
 
 
 def _read(path):
@@ -41,46 +57,48 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
-def status(strata_cmd):
-    """"applied", "missing" (can be applied), "not_needed" (Strata has its own), "unknown" (the line changed:
-    nothing is touched) or "absent" (no server.py there)."""
-    p = server_py(strata_cmd)
+def status(strata_cmd, name):
+    """"applied", "missing" (can be applied), "not_needed" (Strata has its own), "unknown" (the code changed:
+    nothing is touched) or "absent" (the file is not there)."""
+    p = target(strata_cmd, name)
     if not os.path.exists(p):
         return "absent"
     t = _read(p)
-    if SIGNATURE in t:
+    lines = [line.strip() for line in t.splitlines()]
+    if name == "wrap_up":
+        if SIGNATURE in t:
+            return "applied"
+        if any(u in t for u in UPSTREAM):
+            return "not_needed"
+        return "missing" if lines.count(ORIGINAL) == 1 else "unknown"
+    if ADDED in lines:
         return "applied"
-    if any(u in t for u in UPSTREAM):
+    if any('"--ram-budget-mib"' in line and not line.startswith("#") for line in lines):
         return "not_needed"
-    lines = t.splitlines()
-    return "missing" if sum(l.strip() == ORIGINAL for l in lines) == 1 else "unknown"
+    return "missing" if lines.count(ANCHOR) == 1 else "unknown"
 
 
-def apply(strata_cmd):
-    if status(strata_cmd) != "missing":
+def apply(strata_cmd, name):
+    if status(strata_cmd, name) != "missing":
         return False
-    p = server_py(strata_cmd)
+    p = target(strata_cmd, name)
     t = _read(p)
     nl = "\r\n" if "\r\n" in t else "\n"
     lines = t.split(nl)
-    i = next(n for n, l in enumerate(lines) if l.strip() == ORIGINAL)
+    old = ORIGINAL if name == "wrap_up" else ANCHOR
+    i = next(n for n, line in enumerate(lines) if line.strip() == old)
     indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
+    new = PATCHED if name == "wrap_up" else [ANCHOR, ADDED_WHY, ADDED]
     shutil.copy2(p, p + ".strata-tray.orig")
-    lines[i:i + 1] = [indent + l for l in PATCHED]
+    lines[i:i + 1] = [indent + line for line in new]
     _write(p, nl.join(lines))
     return True
 
 
-def revert(strata_cmd):
-    """Puts the original line back (this fix or an earlier copy of it, with the comment block above it that names
-    #8562). Strata's own lines are never touched."""
-    if status(strata_cmd) != "applied":
-        return False
-    p = server_py(strata_cmd)
-    t = _read(p)
-    nl = "\r\n" if "\r\n" in t else "\n"
-    lines = t.split(nl)
-    sig = next(n for n, l in enumerate(lines) if SIGNATURE in l)
+def _wrap_up_block(lines):
+    """(first, last, what goes there) of the wrap_up fix: this one or an earlier copy of it, with the comment block
+    above it that names #8562."""
+    sig = next(n for n, line in enumerate(lines) if SIGNATURE in line)
     start = sig
     while start > 0 and not lines[start].lstrip().startswith("text = (getattr(parser"):
         start -= 1
@@ -91,23 +109,69 @@ def revert(strata_cmd):
     while top > 0 and lines[top - 1].lstrip().startswith("#"):
         top -= 1
     start = next((n for n in range(top, start) if "8562" in lines[n]), start)
-    indent = lines[start][:len(lines[start]) - len(lines[start].lstrip())]
-    lines[start:end + 1] = [indent + ORIGINAL]
+    return start, end, [lines[start][:len(lines[start]) - len(lines[start].lstrip())] + ORIGINAL]
+
+
+def _ram_budget_block(lines):
+    """The same for ram_budget: the added line and, if they come right after the anchor, the comments above it."""
+    end = next(n for n, line in enumerate(lines) if line.strip() == ADDED)
+    top = end
+    while top > 0 and lines[top - 1].lstrip().startswith("#"):
+        top -= 1
+    return (top if top > 0 and lines[top - 1].strip() == ANCHOR else end), end, []
+
+
+def revert(strata_cmd, name):
+    """Takes the fix out and nothing else. Strata's own lines are never touched."""
+    if status(strata_cmd, name) != "applied":
+        return False
+    p = target(strata_cmd, name)
+    t = _read(p)
+    nl = "\r\n" if "\r\n" in t else "\n"
+    lines = t.split(nl)
+    start, end, back = (_wrap_up_block if name == "wrap_up" else _ram_budget_block)(lines)
+    lines[start:end + 1] = back
     _write(p, nl.join(lines))
     return True
 
 
+def turn(name, on):
+    """Applies or removes a fix in the app's Strata and remembers the choice. Returns whether the file changed."""
+    s = S.load()
+    done = (apply if on else revert)(s.get("strata_cmd") or "", name)
+    keep = on and status(s.get("strata_cmd") or "", name) == "applied"
+    s["fixes"] = [n for n in NAMES if (keep if n == name else n in s["fixes"])]
+    S.save(s)
+    return done
+
+
+def put_back(s):
+    """Applies again the chosen fixes that a Strata update took out. Returns [(name, what happened)] of the ones
+    that changed or cannot be applied: "applied" (put back now), "unknown", "absent" or the error."""
+    out = []
+    for name in [n for n in NAMES if n in s["fixes"]]:
+        try:
+            st = status(s["strata_cmd"], name)
+            if st == "missing":
+                apply(s["strata_cmd"], name)
+                st = status(s["strata_cmd"], name)
+            elif st in ("applied", "not_needed"):
+                continue
+        except (OSError, ValueError) as e:
+            st = str(e)
+        out.append((name, st))
+    return out
+
+
 def main():
-    what = sys.argv[1] if len(sys.argv) > 1 else "status"
-    cmd = sys.argv[2] if len(sys.argv) > 2 else S.load().get("strata_cmd", "")
-    if what not in ("status", "apply", "revert") or not cmd:
+    what, names = (sys.argv[1:2] or ["status"])[0], sys.argv[2:]
+    if what not in ("status", "apply", "revert") or (what != "status" and (len(names) != 1 or names[0] not in NAMES)):
         print(__doc__)
         return 2
-    if what == "status":
-        print(status(cmd))
-        return 0
-    done = apply(cmd) if what == "apply" else revert(cmd)
-    print(("done: restart the model to use it" if done else "nothing done") + " (now: %s)" % status(cmd))
+    if what != "status":
+        print("done: restart the model to use it" if turn(names[0], what == "apply") else "nothing done")
+    for name in NAMES:
+        print("%-11s %s" % (name, status(S.load().get("strata_cmd") or "", name)))
     return 0
 
 

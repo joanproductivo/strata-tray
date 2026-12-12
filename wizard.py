@@ -38,21 +38,33 @@ def run(root, on_done):
         parent=w) or v_dir.get()), reload())).grid(row=4, column=2, padx=4)
 
     tk.Label(f, text=T("w_models")).grid(row=5, column=0, sticky="w", pady=(10, 2))
-    lb = tk.Listbox(f, selectmode="multiple", height=8, exportselection=False)
-    lb.grid(row=6, column=0, columnspan=2, sticky="we")
+    box = tk.Canvas(f, height=170, highlightthickness=1, highlightbackground="#bbb")
+    bar = ttk.Scrollbar(f, orient="vertical", command=box.yview)
+    box.configure(yscrollcommand=bar.set)
+    box.grid(row=6, column=0, columnspan=2, sticky="we", padx=(0, 16))
+    bar.grid(row=6, column=1, sticky="nse")
+    rows = tk.Frame(box)
+    box.create_window(0, 0, window=rows, anchor="nw")
+    rows.bind("<Configure>", lambda e: box.configure(scrollregion=box.bbox("all")))
     ttk.Button(f, text=T("reload"), command=lambda: reload()).grid(row=6, column=2, padx=4, sticky="n")
     note = tk.Label(f, text="", fg="#a33", justify="left", wraplength=560)
     note.grid(row=7, column=0, columnspan=3, sticky="w")
-    found = {}
+    found, picks = {}, {}                       # {model: {context: path}}, {model: (chosen, name)}
 
     def reload():
+        typed = {m: (on.get(), name.get()) for m, (on, name) in picks.items()}        # not saved yet: kept
+        for child in rows.winfo_children():
+            child.destroy()
         found.clear()
-        found.update(S.list_profiles(v_dir.get()))
-        lb.delete(0, "end")
-        for i, pid in enumerate(found):
-            lb.insert("end", pid)
-            if pid in (s.get("profiles") or []) or not s.get("profiles"):
-                lb.selection_set(i)
+        picks.clear()
+        found.update(S.list_models(v_dir.get()))
+        for i, (model, configs) in enumerate(found.items()):
+            on, text = typed.get(model, (model in s["models"] or not s["models"], S.name_of(s, model)))
+            chosen, name = picks[model] = tk.BooleanVar(value=on), tk.StringVar(value=text)
+            ttk.Checkbutton(rows, text=model, variable=chosen).grid(row=i, column=0, sticky="w", padx=4)
+            tk.Label(rows, text=", ".join(S.context_label(c) for c in sorted(configs, key=lambda c: c or 0)),
+                     fg="#777").grid(row=i, column=1, sticky="w", padx=8)
+            ttk.Entry(rows, textvariable=name, width=30).grid(row=i, column=2, sticky="w", padx=4, pady=1)
         note.config(text="" if found else T("w_no_configs"))
 
     addresses = system.address_options()
@@ -84,7 +96,9 @@ def run(root, on_done):
 
     def save():
         cmd = v_cmd.get().strip()
-        chosen = [lb.get(i) for i in lb.curselection()]
+        chosen = [m for m, (on, _name) in picks.items() if on.get()]
+        names = dict(s["names"], **{m: name.get().strip() for m, (_on, name) in picks.items()})
+        names = {m: n for m, n in names.items() if n and n != m}
         listen = v_listen.get().split()[0] if v_listen.get().strip() else "127.0.0.1"
         try:
             port, pport = int(v_port.get()), int(v_pport.get())
@@ -93,10 +107,17 @@ def run(root, on_done):
         if not os.path.exists(cmd):
             return messagebox.showerror(system.NAME, T("no_strata"), parent=w)
         if not chosen:
-            return messagebox.showerror(system.NAME, T("w_no_configs"), parent=w)
+            return messagebox.showerror(system.NAME, T("w_none_chosen" if found else "w_no_configs"), parent=w)
+        same = S.bad_names(chosen, names)
+        if same:
+            return messagebox.showerror(system.NAME, T("w_bad_names", names=", ".join(same)), parent=w)
         new = dict(S.load())
-        new.update({"strata_cmd": cmd, "launch_dir": v_dir.get().strip(), "profiles": chosen, "listen": listen,
-                    "port": port, "proxy": bool(v_proxy.get()), "proxy_port": pport})
+        new.update({"strata_cmd": cmd, "launch_dir": v_dir.get().strip(), "models": chosen, "names": names,
+                    "listen": listen, "port": port, "proxy": bool(v_proxy.get()), "proxy_port": pport})
+        if new.get("active") not in chosen:
+            new["active"] = chosen[0]
+        if not new.get("context"):
+            new["context"] = S.resolve(new)[1]
         bad = S.validate(new)
         if bad:
             return messagebox.showerror(system.NAME, T("bad_values", keys=", ".join(bad)), parent=w)
@@ -110,9 +131,7 @@ def run(root, on_done):
                         engine.program_name(c) for c in others)) + "\n\n" + T("w_continue"), parent=w):
                     return
         before = S.read_key(s)
-        key = S.choose_key(v_key.get(), before, [S.config_key(found[p]) for p in chosen], listen)
-        if new.get("active") not in chosen:
-            new["active"] = chosen[0]
+        key = S.choose_key(v_key.get(), before, [S.config_key(p) for m in chosen for p in found[m].values()], listen)
         try:
             old = S.load()
             S.write_key(new, key)

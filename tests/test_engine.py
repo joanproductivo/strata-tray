@@ -4,9 +4,11 @@ DATA = tempfile.mkdtemp(prefix="strata-tray-test-")       # never the app's own 
 atexit.register(shutil.rmtree, DATA, True)
 os.environ.setdefault("STRATA_TRAY_DATA", DATA)
 
-import http.server, json, socket, subprocess, sys, threading, time, unittest
+import http.server, json, socket, subprocess, sys, threading, time, unittest, warnings
+from unittest import mock
 
 import engine
+import fixes
 import settings as S
 
 
@@ -70,7 +72,7 @@ class Engine(unittest.TestCase):
         os.makedirs(os.path.join(d, "bin"))
         with open(os.path.join(d, "strata.py"), "w"):
             pass
-        self.assertEqual(engine.strata_root(os.path.join(d, "bin", "strata.cmd")), d)
+        self.assertEqual(S.strata_root(os.path.join(d, "bin", "strata.cmd")), d)
         self.assertEqual(engine.reach("0.0.0.0"), "127.0.0.1")
         self.assertEqual(engine.reach("100.64.1.2"), "100.64.1.2")
 
@@ -183,7 +185,8 @@ class Start(unittest.TestCase):
         self.cmd = os.path.join(tempfile.mkdtemp(dir=DATA), "strata.cmd")
         open(self.cmd, "w").close()
         d, name = os.path.split(self.cfg)
-        self.s = dict(S.DEFAULTS, strata_cmd=self.cmd, launch_dir=d, active=name[:-5], reasoning_budget=5)
+        self.s = dict(S.DEFAULTS, strata_cmd=self.cmd, launch_dir=d, active=name[:-len("-128k.json")], context=131072,
+                      reasoning_budget=5)
         S.write_key(self.s, "")
 
     def test_no_key_beyond_this_pc_is_refused_before_anything_is_written(self):
@@ -193,6 +196,50 @@ class Start(unittest.TestCase):
             self.assertFalse(ok)
             self.assertEqual(msg, engine.T("no_key"))
             self.assertEqual(text(self.cfg), before)
+
+    def test_switch_saves_the_choice_and_keeps_the_other(self):
+        S.save(self.s)
+        with mock.patch.object(engine, "stop", lambda s: []), mock.patch.object(engine, "port_open", lambda *a: True), \
+                mock.patch.object(engine, "start", lambda s, say: (True, (s["active"], s["context"]))):
+            self.assertEqual(engine.switch({"active": "m"}), (True, engine.T("already_loaded")))
+            self.assertEqual(engine.switch({"context": 262144}), (True, ("m", 262144)))
+            self.assertEqual(engine.switch({"active": "other"}), (True, ("other", 262144)))
+            with mock.patch.object(engine, "stop", lambda s: S.save(dict(S.load(), language="es"))):
+                engine.switch({"active": "m"})                  # what was saved while it stopped is kept
+        self.assertEqual([S.load()[k] for k in ("active", "context", "language")], ["m", 262144, "es"])
+
+    def test_a_broken_or_edited_config_is_not_started(self):
+        for content in ("{", json.dumps({"args": ["--max-context", "4096"], "model_name": "x"})):
+            path = self.cfg.replace("128k", "256k")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(content)
+            self.assertEqual(engine.start(dict(self.s, context=262144)), (False, engine.T("no_config", path=path)))
+
+    def test_start_makes_the_context_and_puts_the_fixes_back(self):
+        """`python strata.py serve` is a script that says it is ready and keeps its command line."""
+        root = os.path.dirname(self.cmd)
+        with open(os.path.join(root, "strata.py"), "w", encoding="utf-8") as f:
+            f.write("import sys, time\nif sys.argv[1] == 'serve':\n"
+                    "    open(sys.argv[sys.argv.index('--ready-file') + 1], 'w').write(' '.join(sys.argv))\n"
+                    "    time.sleep(60)\n")
+        os.makedirs(os.path.join(root, "strata_control"))
+        family = os.path.join(root, "strata_control", "qwen4_family.py")
+        with open(family, "w", encoding="utf-8") as f:
+            f.write(fixes.ANCHOR + "\n")
+        s = dict(self.s, context=262144, fixes=["ram_budget", "wrap_up"], retries=1, port=1)
+        engine.CANCEL.clear()
+        with mock.patch.dict(os.environ, STRATA_PYTHON=sys.executable), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)            # start() leaves the server running
+            ok, msg = engine.start(s)
+            self.assertTrue(ok, msg)
+            with open(engine.READY, encoding="utf-8") as f:
+                line = f.read()
+            engine.stop(s)
+        self.assertIn("m-256k.json", line)
+        self.assertIn(engine.T("fix_name_wrap_up"), msg)                # no server.py there: it says so
+        self.assertNotIn(engine.T("fix_name_ram_budget"), msg)
+        self.assertIn(fixes.ADDED, text(family))
+        self.assertIn('"262144"', text(self.cfg.replace("128k", "256k")))
 
     def test_bad_key_is_refused(self):
         S.write_key(self.s, "a,b")

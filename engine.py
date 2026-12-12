@@ -1,11 +1,13 @@
-"""Start, stop and check the Strata server of the active profile. Standard library only.
+"""Start, stop and check the Strata server of the active model. Standard library only.
 
 The address, port and API key are passed when the server starts (`strata serve --host --port`, STRATA_API_KEY), so
 the app never rewrites them in Strata's run config. The run config is only written for the fine-tuning settings the
-person set explicitly in the app (everything else stays as Strata wrote it)."""
+person set explicitly in the app (everything else stays as Strata wrote it), and created for a context that the
+model does not have yet (settings.derive_config)."""
 import ctypes, http.client, json, os, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
 from ctypes import wintypes
 
+import fixes
 import settings as S
 from i18n import T
 
@@ -138,16 +140,10 @@ def ps_quote(text):
     return "'" + text + "'"
 
 
-def strata_root(strata_cmd):
-    """The Strata Terminal folder (the one with strata.py), as strata.cmd finds it."""
-    here = os.path.dirname(os.path.abspath(strata_cmd))
-    return here if os.path.exists(os.path.join(here, "strata.py")) else os.path.dirname(here)
-
-
 def strata(strata_cmd, *args):
     """(command, environment) to run `strata <args>` with the Python strata.cmd itself would use (the order is
     in its header), without going through cmd.exe: no quoting problems with &, ^ or % in paths."""
-    root = strata_root(strata_cmd)
+    root = S.strata_root(strata_cmd)
     env = dict(os.environ, PYTHONUTF8="1")
     env.pop("STRATA_API_KEY", None)
     bundled = os.path.join(root, "python", "python.exe")
@@ -236,7 +232,7 @@ def is_strata(cmd, strata_cmd):
         return True
     if not strata_cmd or not os.path.exists(strata_cmd):
         return False
-    root = strata_root(strata_cmd)              # \\current is a link to the version's folder: both count
+    root = S.strata_root(strata_cmd)            # \\current is a link to the version's folder: both count
     roots = {os.path.normcase(os.path.join(r, "")) for r in (root, os.path.realpath(root))}
     return any(os.path.normcase(os.path.normpath(a)).startswith(tuple(roots)) for a in args[:3] if os.path.isabs(a))
 
@@ -248,8 +244,8 @@ def program_name(cmd):
 
 
 def stop(s):
-    """Stops the server this app started for the active profile: the process tree it launched (also while the model
-    is still loading and nothing listens yet), a `strata launch` of the same profile, and a Strata server that
+    """Stops the server this app started for the active model: the process tree it launched (also while the model
+    is still loading and nothing listens yet), a `strata launch` of the same run config, and a Strata server that
     listens on the model's port. Another program on that port is left alone. Returns [(pid, command line)] of
     what still listens there (empty = the port is free)."""
     pid, born = _saved()
@@ -257,7 +253,8 @@ def stop(s):
     if mine:
         kill_tree(pid)
     if s.get("strata_cmd") and s.get("active") and os.path.exists(s["strata_cmd"]):
-        cmd, env = strata(s["strata_cmd"], "launch", "--stop", "--preset", s["active"])
+        name = os.path.splitext(os.path.basename(S.resolve(s)[0]))[0]
+        cmd, env = strata(s["strata_cmd"], "launch", "--stop", "--preset", name)
         run(cmd, 200, env)      # Strata gives itself up to 180 s
     killed = [p for p, cmd in listeners(s["port"]) if is_strata(cmd, s.get("strata_cmd"))]
     for p in killed:
@@ -326,13 +323,11 @@ def hint_from_log():
 
 
 def start(s, say=lambda text: None):
-    """Starts the active profile. Returns (ok, message). The tray's Stop sets CANCEL to end it."""
+    """Starts the active model with the chosen context. Returns (ok, message). The tray's Stop sets CANCEL to end
+    it."""
     with SwitchLock() as mine:
         if not mine:
             return False, T("busy")
-        path = S.config_path(s)
-        if not os.path.exists(path):
-            return False, T("no_config", path=path)
         if not os.path.exists(s.get("strata_cmd") or ""):
             return False, T("no_strata")
         bad = S.validate(s)
@@ -346,9 +341,20 @@ def start(s, say=lambda text: None):
             return False, T("bad_key")
         if not key and not S.is_local(s["listen"]):
             return False, T("no_key")
-        _, msg = apply_config(s, path)
+        try:
+            S.derive_config(s)
+            path, ctx = S.resolve(s)
+            cfg = S.read_config(path)
+            if not cfg or S.config_context(cfg) != ctx:         # missing, broken, or edited to another context
+                return False, T("no_config", path=path)
+            _, msg = apply_config(s, path)
+        except OSError as e:
+            return False, T("not_saved", err=e)
         if msg:
             say(msg)
+        lost = "".join("\n" + T("fix_lost", name=T("fix_name_" + n),
+                                state=T("fix_" + st) if st in ("unknown", "absent") else st)
+                       for n, st in fixes.put_back(s) if st != "applied")
         engine_log = S.read_config(path).get("log")
         retries = int(s["retries"])
         for attempt in range(1, retries + 1):
@@ -378,7 +384,7 @@ def start(s, say=lambda text: None):
             t0, pinned = time.time(), False
             while time.time() - t0 < START_TIMEOUT_S and not CANCEL.is_set():
                 if os.path.exists(READY) and os.path.getsize(READY) > 0:
-                    return True, T("ready_in", s=time.time() - t0)
+                    return True, T("ready_in", s=time.time() - t0) + lost
                 if p.poll() is not None:
                     break
                 if _log_says(engine_log, since, "could not pin RAM"):
@@ -390,21 +396,22 @@ def start(s, say=lambda text: None):
                 return False, T("cancelled")
             say(T("attempt_failed", n=attempt) + (" (could not pin RAM)" if pinned else ""))
         stop(s)
-        return False, T("not_started", n=retries, hint=hint_from_log())
+        return False, T("not_started", n=retries, hint=hint_from_log()) + lost
 
 
-def switch_profile(pid, say=lambda text: None):
-    """Serves profile `pid`: stops the current one if it is another, starts this one. Saves the choice."""
+def switch(choice, say=lambda text: None):
+    """Serves another model or another context: `choice` is {"active": model} or {"context": tokens}. Stops the
+    current one if it is different, saves the choice and starts."""
     with SwitchLock() as mine:
         if not mine:
             return False, T("busy")
         s = S.load()
-        if s.get("active") == pid and port_open(s["listen"], s["port"]):
+        if dict(s, **choice) == s and port_open(s["listen"], s["port"]):
             return True, T("already_loaded")
-        stop(s)
-        s["active"] = pid
-        S.save(s)
-        return start(s, say)
+        stop(s)                                 # it can take minutes: the settings may have changed meanwhile
+        new = dict(S.load(), **choice)
+        S.save(new)
+        return start(new, say)
 
 
 def wait_ip(ip, limit=180):

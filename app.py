@@ -58,7 +58,7 @@ class App:
                     self.set("idle", T("unloaded"))
                 elif what == "strata":
                     tok = live.get("tok_s")
-                    self.set("serving", self.s.get("active", "") + ((", %.0f tok/s" % tok) if tok else "")
+                    self.set("serving", self.serving_what() + ((", %.0f tok/s" % tok) if tok else "")
                              + ("" if m else T("other_key")))
                 elif what == "other":
                     self.set("stopped", T("port_other", port=self.s["port"]))
@@ -73,7 +73,7 @@ class App:
         threading.Thread(target=f, daemon=True).start()
 
     def note(self, text):
-        self.tray.notify(text, system.NAME)
+        self.tray.notify(text[:255], system.NAME)          # the most that Windows takes
 
     def job(self, f):
         """Runs a start, restart or switch in the background. Only one at a time: while one runs, another click does
@@ -136,18 +136,25 @@ class App:
                 self.set("failed", text)
         self.note(text)
 
-    def choose(self, pid):
-        return lambda *_: self.job(lambda: self.switch(pid)) if pid != self.s.get("active") else None
+    def serving_what(self, s=None):
+        """"name, 128K": the model and its context."""
+        s = s or self.s
+        return "%s, %s" % (S.name_of(s, s.get("active") or "-"), S.context_label(S.resolve(s)[1]))
 
-    def switch(self, pid):
-        s = S.load()
-        if engine.probe(s)[0] in ("closed", "other"):
-            s["active"] = pid
-            S.save(s)
-            self.note(T("model_next_start", name=pid))
+    def choose(self, key, value):
+        """The click on a model (key "active") or on a context (key "context")."""
+        now = S.resolve(self.s)[1] if key == "context" else self.s.get(key)
+        return lambda *_: self.job(lambda: self.switch({key: value})) if value != now else None
+
+    def switch(self, choice):
+        idle = not engine.SwitchLock.busy() and engine.probe(S.load())[0] in ("closed", "other")
+        new = dict(S.load(), **choice)
+        if idle:                                # nothing serves and nothing is being loaded
+            S.save(new)
+            self.note(T("model_next_start", name=self.serving_what(new)))
             return None, ""
-        self.say(T("switching_to", name=pid))
-        return engine.switch_profile(pid, self.say)
+        self.say(T("switching_to", name=self.serving_what(new)))
+        return engine.switch(choice, self.say)
 
     def toggle_autostart(self, *_):
         s = S.load()
@@ -184,7 +191,7 @@ class App:
         self.note(T("copied", what=what))
 
     def open_engine_log(self):
-        log = S.read_config(S.config_path(self.s)).get("log")
+        log = S.read_config(S.resolve(self.s)[0]).get("log")
         if log and os.path.exists(log):
             os.startfile(log)
         else:
@@ -206,8 +213,11 @@ class App:
             system.close_proxies()              # the old address must not stay open; watch() starts the new one
         self.restart_keepalive()
         self.tray.menu = self.menu()
-        if key_changed and self.state in ("serving", "idle"):
-            self.note(T("key_restart"))
+        if self.state in ("serving", "idle"):
+            if key_changed:
+                self.note(T("key_restart"))
+            elif any(old.get(k) != self.s.get(k) for k in ("active", "context", "launch_dir")):
+                self.note(T("model_restart", name=self.serving_what()))
 
     # ----- menu -------------------------------------------------------------------------------------------------
     def menu(self):
@@ -215,9 +225,12 @@ class App:
         serving = self.state in ("serving", "idle")
         busy = self.state in ("loading", "switching")
         ready = not S.needs_setup(self.s)
-        models = [I(pid, self.choose(pid), radio=True, enabled=not busy,
-                    checked=(lambda p: lambda item: self.s.get("active") == p)(pid))
-                  for pid in self.s.get("profiles") or []]
+        models = [I(S.name_of(self.s, m), self.choose("active", m), radio=True, enabled=not busy,
+                    checked=(lambda x: lambda item: self.s.get("active") == x)(m)) for m in self.s.get("models") or []]
+        now = S.resolve(self.s)[1]
+        contexts = [I(S.context_label(c) + ("" if there else T("context_new")), self.choose("context", c), radio=True,
+                      enabled=not busy, checked=(lambda x: lambda item: x == now)(c))
+                    for c, there in S.contexts(self.s)]
         return M(
             # pystray runs the default item on a click on the icon even when it is disabled
             I(T("start"), lambda: self.job(self.do_start), enabled=ready and not serving and not busy,
@@ -225,6 +238,7 @@ class App:
             I(T("stop"), lambda: self.run(self.do_stop), enabled=serving or self.state == "loading"),
             I(T("restart"), lambda: self.job(self.do_restart), enabled=serving and not busy),
             I(T("model"), M(*models) if models else M(I(T("no_models"), None, enabled=False))),
+            I(T("context"), M(*contexts) if contexts else M(I(T("no_contexts"), None, enabled=False))),
             I(T("autostart_engine"), self.toggle_autostart, checked=lambda item: bool(self.s.get("autostart_engine"))),
             I(T("open_at_login"), self.toggle_login, checked=lambda item: self.at_login),
             M.SEPARATOR,

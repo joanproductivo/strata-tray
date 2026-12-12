@@ -14,10 +14,16 @@ en cada turno.
 ## Qué hace
 
 - **Icono en la bandeja** con el estado (gris parado, naranja cargando, verde sirviendo, azul descargado, rojo
-  fallo) y un menú: Arrancar, Parar, Reiniciar, Modelo, Estado, Ajustes, Copiar la URL, Copiar la clave API.
-- **Menú de modelos**: los modelos que elijas en Configurar (de los que hayas preparado con `strata launch`). Si
-  hay un modelo sirviendo, al elegir otro se para el actual y se arranca el nuevo con la misma dirección, puerto y
-  clave; si no, queda elegido para el próximo Arrancar.
+  fallo) y un menú: Arrancar, Parar, Reiniciar, Modelo, Contexto, Estado, Ajustes, Copiar la URL, Copiar la clave API.
+- **Modelo y contexto, por separado**: el menú Modelo tiene los modelos que elijas en Configurar (de los que hayas
+  preparado con `strata launch`), con el nombre que les pongas; el menú Contexto, los tamaños del modelo elegido.
+  Cambiar de modelo conserva el contexto, y al revés. Si hay un modelo sirviendo, al elegir otra cosa se para y se
+  arranca de nuevo con la misma dirección, puerto y clave; si no, queda elegida para el próximo Arrancar.
+- **Contextos nuevos sin volver a preparar el modelo** (familia Qwen4): siempre se ofrecen 64K, 128K y 256K. El que
+  ponga "(nuevo)" se crea en el próximo arranque a partir de otro contexto del mismo modelo, con los mismos ajustes
+  (formato K/V, RAM...); si no arranca, prepáralo con `strata launch`. Las demás familias solo
+  ofrecen los contextos que hayas preparado, porque `strata launch` calcula cantidades de memoria para cada uno. Un
+  modelo que no tenga el contexto elegido usa el más cercano que tenga.
 - **Dirección y clave al arrancar**: el servidor escucha donde elijas (este PC, tu red, una dirección de VPN como
   Tailscale) con tu clave API, que se pasan a `strata serve` al arrancar. Para eso no se reescriben ficheros de
   Strata.
@@ -29,7 +35,7 @@ en cada turno.
 
 - Windows 10 u 11.
 - [Strata Terminal](https://github.com/Niko1221/Strata) (`strata.cmd`), con al menos un modelo preparado: ejecuta
-  `strata launch` una vez por modelo y tamaño de contexto (lo descarga, lo ajusta y lo sirve; ciérralo después).
+  `strata launch` una vez por modelo (lo descarga, lo ajusta y lo sirve; ciérralo después).
 - Python 3.10 o posterior de [python.org](https://www.python.org/downloads/windows/), marcando "Add python.exe to
   PATH". El Python de Microsoft Store no sirve: guarda una copia privada de AppData, y los accesos y ajustes
   acabarían donde Windows y Strata no miran.
@@ -43,7 +49,7 @@ en cada turno.
    `pillow`) y añade **Strata Tray** al menú Inicio. `install.cmd -Desktop` añade también un acceso en el escritorio.
 3. Abre **Strata Tray** desde el menú Inicio. La primera vez abre **Configurar**:
    - dónde está `strata.cmd` (lo encuentra solo si está en el PATH o en `%LOCALAPPDATA%\Strata`),
-   - qué modelos van en el menú,
+   - qué modelos van en el menú, y el nombre con el que los piden los clientes,
    - la dirección donde escuchar y el puerto,
    - si se usa el proxy,
    - la clave API: conservar la que Strata ya tiene para esos modelos (los clientes siguen funcionando) o crear
@@ -60,7 +66,7 @@ OpenAI:
 ```
 URL base:  http://<dirección>:<puerto>/v1    (el puerto del proxy si el proxy está activo)
 Clave API: la copiada (Authorization: Bearer ... o x-api-key)
-Modelo:    cualquier nombre; o un id de /v1/models para cambiar a ese modelo
+Modelo:    cualquier nombre; o uno de /v1/models para cambiar a ese modelo (con el contexto elegido en la app)
 ```
 
 ## El proxy
@@ -79,8 +85,8 @@ El proxy se pone delante de Strata y:
   manda nada;
 - avisa a Strata en cuanto el cliente se va, para que la gráfica no trabaje para nadie; y si Strata se para a
   medias, el cliente recibe un error, nunca media llamada a una herramienta;
-- lista los modelos del menú en `GET /v1/models` y carga el que pida una petición (espera a las peticiones en
-  curso, cambia y sigue). Cualquier otro nombre lo atiende el modelo cargado;
+- lista los modelos del menú por su nombre en `GET /v1/models` y carga el que pida una petición (espera a las
+  peticiones en curso, cambia y sigue). Cualquier otro nombre lo atiende el modelo cargado;
 - opcionalmente (desactivado por defecto) corrige palabras chinas, japonesas o coreanas que el modelo cuela en
   texto de otro idioma, preguntando al mismo modelo la palabra buena. Esa petición aparte hace que Strata pierda
   la conversación que tenía en memoria, así que cuesta una relectura.
@@ -107,22 +113,32 @@ corrección CJK activada, los fragmentos que sustituyó.
 
 Los flags del motor (`--ram-budget-mib`, `--vram-reserve`...) no son ajustes de esta app: dependen de la familia del
 modelo y del hardware. Strata aplica la lista `user_args` de la configuración encima de sus propios argumentos, así
-que ese es su sitio, por ejemplo `"user_args": ["--ram-budget-mib", "8000"]`.
+que ese es su sitio, por ejemplo `"user_args": ["--vram-reserve", "960"]`. `--ram-budget-mib` necesita el arreglo de
+abajo: sin él, Strata deja fuera ese flag con Qwen4.
 
-## Arreglo opcional para Qwen4 (ventana Estado)
+## Arreglos opcionales para Qwen4 (ventana Estado)
 
-Con tope de pensamiento, cuando Strata corta el pensamiento lo cierra con una línea que acaba en `\n</think>\n\n`.
-La plantilla de chat de Qwen4 escribe los turnos anteriores como `<think>...</think>respuesta` sin esos saltos de
-línea, así que tras cada corte el turno siguiente no coincide y se relee toda la conversación. La pull request
-[#8562](https://github.com/Niko1221/Strata/pull/8562) de Strata cambia esa línea para Qwen4; hasta que una versión
-la incluya, la ventana Estado puede aplicar el mismo cambio a tu instalación de Strata (`serve\server.py`):
+La ventana Estado puede cambiar una línea de tu instalación de Strata por cada uno de estos:
 
-- pregunta antes, guarda una copia (`server.py.strata-tray.orig`) y se quita con un clic;
-- si tu versión de Strata ya trae su propio arreglo, o ese código cambió, no hace nada;
-- `strata update` sustituye el fichero: vuelve a aplicarlo después de actualizar, y reinicia el modelo.
+- **Cierre del pensamiento** (`serve\server.py`). Con tope de pensamiento, cuando Strata corta el pensamiento lo
+  cierra con una línea que acaba en `\n</think>\n\n`. La plantilla de chat de Qwen4 escribe los turnos anteriores
+  como `<think>...</think>respuesta` sin esos saltos de línea, así que tras cada corte el turno siguiente no coincide
+  y se relee toda la conversación. La pull request [#8562](https://github.com/Niko1221/Strata/pull/8562) de Strata
+  cambia esa línea para Qwen4; este es el mismo cambio.
+- **Límite de RAM** (`strata_control\qwen4_family.py`). El motor de Qwen4 acepta `--ram-budget-mib`, cuánta RAM puede
+  fijar para el modelo, pero `strata serve` lo deja fuera al arrancarlo. En un PC con poca RAM (visto con 16 GB) el
+  motor puede entonces no arrancar, con "could not pin RAM". El arreglo deja pasar el flag; no hace nada si la
+  configuración no lo lleva, por ejemplo `"user_args": ["--ram-budget-mib", "5000"]`.
 
-También desde una consola: `python fixes.py status|apply|revert`. Quitarla devuelve la línea a la original de
-Strata: quita el arreglo y nada más.
+Para los dos:
+
+- la app pregunta antes, guarda una copia (`<fichero>.strata-tray.orig`) y quita el arreglo con un clic;
+- si tu versión de Strata ya trae el suyo, o ese código cambió, no hace nada;
+- `strata update` sustituye los ficheros: la app repone los arreglos que aplicaste con ella la próxima vez que
+  arranca un modelo, y avisa si no puede. Para que deje de hacerlo, quita el arreglo en la ventana Estado.
+
+También desde una consola: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert
+ram_budget`. Quitar un arreglo quita esas líneas y nada más.
 
 ## Seguridad
 

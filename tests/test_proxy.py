@@ -106,10 +106,10 @@ DONE = b"data: [DONE]\n\n"
 class Http(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp(dir=DATA)
-        for pid, name in (("p1", "Real-1"), ("p2", "Real-2")):
-            with open(os.path.join(d, pid + ".json"), "w", encoding="utf-8") as f:
-                json.dump({"args": ["x"], "model_name": name}, f)
-        self.s = dict(S.DEFAULTS, launch_dir=d, profiles=["p1", "p2"], active="p1")
+        for model, name in (("p1", "Real-1"), ("p2", "Real-2")):
+            with open(os.path.join(d, model + "-128k.json"), "w", encoding="utf-8") as f:
+                json.dump({"args": ["--max-ctx", "131072"], "model_name": name}, f)
+        self.s = dict(S.DEFAULTS, launch_dir=d, models=["p1", "p2"], names={"p2": "Mine"}, active="p1", context=262144)
         S.save(self.s)
         S.write_key(self.s, "sk-k")
         self.sent, self.switched, self.cut = [], [], threading.Event()
@@ -194,7 +194,7 @@ class Http(unittest.TestCase):
                 self.assertEqual(self.call(method, path, self.chat_body("p2"), Authorization=auth)[0], 401)
         self.assertEqual((self.sent, self.switched), ([], []))
         code, body = self.call("GET", "/v1/models", **{"x-api-key": "sk-k", "Authorization": ""})
-        self.assertEqual((code, [m["id"] for m in json.loads(body)["data"]][:1]), (200, ["p1"]))
+        self.assertEqual((code, [m["id"] for m in json.loads(body)["data"]]), (200, ["p1", "Mine"]))
 
     def test_wrong_key_is_answered_before_the_body_comes(self):
         sock = self.open("POST", "/v1/chat/completions", Authorization="", **{"Content-Length": str(100 << 20)})

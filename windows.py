@@ -1,5 +1,5 @@
 """The Status and Settings windows."""
-import tkinter as tk
+import os, tkinter as tk
 from tkinter import ttk, messagebox
 
 import engine
@@ -17,55 +17,63 @@ def status_window(app):
         return
     w = app.status_win = tk.Toplevel(app.root)
     w.title(system.NAME + " - " + T("status_title"))
-    w.geometry("620x560")
+    w.geometry("660x640")
     txt = tk.Text(w, wrap="word", font=("Consolas", 9), bg="#111418", fg="#dde3ea", borderwidth=0)
     txt.pack(fill="both", expand=True, padx=8, pady=8)
     bar = tk.Frame(w)
     bar.pack(fill="x", padx=8, pady=(0, 8))
-    b_apply = ttk.Button(bar, text=T("fix_apply"), command=lambda: fix(app, txt, "apply"))
-    b_revert = ttk.Button(bar, text=T("fix_revert"), command=lambda: fix(app, txt, "revert"))
-    ttk.Button(bar, text=T("refresh"), command=lambda: paint(app, txt, b_apply, b_revert)).pack(side="left")
-    b_apply.pack(side="left", padx=6)
-    b_revert.pack(side="left")
+    ttk.Button(bar, text=T("refresh"), command=lambda: paint(app, txt, buttons)).pack(side="left")
+    buttons = {}
+    for name in fixes.NAMES:
+        buttons[name] = ttk.Button(bar)
+        buttons[name].pack(side="left", padx=(6, 0))
     ttk.Button(bar, text=T("close"), command=w.destroy).pack(side="right")
-    txt.buttons = (b_apply, b_revert)
-    paint(app, txt, b_apply, b_revert)
+    paint(app, txt, buttons)
 
 
-def fix(app, txt, what):
-    cmd = S.load().get("strata_cmd", "")
-    if what == "apply" and not messagebox.askyesno(system.NAME, T("fix_confirm", path=fixes.server_py(cmd))):
+def fix(app, txt, buttons, name, on):
+    """The button of a fix: applies it (after asking) or removes it."""
+    cmd = S.load().get("strata_cmd") or ""
+    if on and not messagebox.askyesno(system.NAME, T("fix_confirm", path=fixes.target(cmd, name))):
         return
-    done = fixes.apply(cmd) if what == "apply" else fixes.revert(cmd)
-    messagebox.showinfo(system.NAME, T("fix_done") if done else T("fix_nothing", state=fixes.status(cmd)))
-    paint(app, txt, *txt.buttons)
+    try:
+        done = fixes.turn(name, on)
+        text = T("fix_done") if done else T("fix_nothing", state=T("fix_" + fixes.status(cmd, name)))
+    except (OSError, ValueError) as e:
+        text = T("not_saved", err=e)
+    messagebox.showinfo(system.NAME, text)
+    paint(app, txt, buttons)
 
 
-def paint(app, txt, b_apply, b_revert):
+def paint(app, txt, buttons):
     s = app.s = S.load()
     L = []
     L.append("%-10s %s   %s" % (T("h_state"), T("state_" + app.state).upper(), app.detail))
-    L.append("%-10s %s" % (T("h_profile"), s.get("active") or "-"))
+    L.append("%-10s %s" % (T("h_model"), app.serving_what()))
     L.append("%-10s %s" % (T("h_clients"), system.client_url(s)))
     L.append("%-10s http://%s:%s/v1   %s" % (T("h_engine"), s["listen"], s["port"],
                                              T("proxy_on", port=s["proxy_port"]) if s.get("proxy") else T("proxy_off")))
     L.append("")
-    path = S.config_path(s)
+    path, ctx = S.resolve(s)
     rows = engine.check_config(s, path)
     L.append(T("h_config", path=path))
     if rows is None:
-        L.append("  " + T("no_config", path=path))
+        L.append("  " + (T("config_new") if ctx and not os.path.exists(path) else T("no_config", path=path)))
     elif not rows:
         L.append("  " + T("config_untouched"))
     for k, have, want, ok in rows or []:
         L.append("  %s %s = %s%s" % ("OK  " if ok else "NEXT", k, have, "" if ok else "  ->  %s" % want))
     L.append("")
-    st = fixes.status(s.get("strata_cmd", ""))
-    L.append(T("h_fix"))
-    L.append("  " + T("fix_" + st))
-    L.append("  " + T("fix_why"))
-    b_apply.state(["!disabled"] if st == "missing" else ["disabled"])
-    b_revert.state(["!disabled"] if st == "applied" else ["disabled"])
+    L.append(T("h_fixes"))
+    for name, button in buttons.items():
+        st, chosen = fixes.status(s.get("strata_cmd") or "", name), name in s["fixes"]
+        on = st != "applied" and not chosen     # the button applies it, or removes it (and it is not put back again)
+        L.append("  %s: %s%s" % (T("fix_name_" + name), T("fix_" + st),
+                                 T("fix_by_hand") if st == "applied" and not chosen else ""))
+        L.append("    " + T("fix_why_" + name))
+        button.config(text=T("fix_apply" if on else "fix_revert", name=T("fix_name_" + name)),
+                      command=lambda n=name, o=on: fix(app, txt, buttons, n, o))
+        button.state(["!disabled"] if chosen or st in ("applied", "missing") else ["disabled"])
     others = engine.gpu_others()
     L.append("")
     L.append("%s %s" % (T("h_gpu_others"), ", ".join(others) if others else T("nothing")))

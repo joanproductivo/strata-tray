@@ -1,5 +1,5 @@
-"""Settings, API key and the list of Strata run configs (profiles). Standard library only."""
-import glob, ipaddress, json, math, os, secrets, threading, time
+"""Settings, API key and the models Strata has run configs for. Standard library only."""
+import glob, ipaddress, json, math, os, re, secrets, threading, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("STRATA_TRAY_DATA") or os.path.join(HERE, "data")
@@ -8,8 +8,11 @@ SETTINGS = os.path.join(DATA, "settings.json")
 DEFAULTS = {
     "strata_cmd": "",            # ...\bin\strata.cmd of Strata Terminal
     "launch_dir": os.path.join(os.environ.get("LOCALAPPDATA", ""), "Strata", "launch"),
-    "profiles": [],              # ids (run config file names without .json) shown in the Model menu
-    "active": "",
+    "models": [],                # ids of the models shown in the Model menu (see list_models)
+    "names": {},                 # {model id: the name the person gave it}; clients ask for the model by it
+    "active": "",                # the model served...
+    "context": None,             # ...and its context, in tokens: two separate choices
+    "fixes": [],                 # local fixes of Strata (fixes.py) to put back if an update removes them
     "listen": "127.0.0.1",
     "port": 8080,
     "proxy": False,
@@ -77,6 +80,12 @@ def load():
         s.update(saved if isinstance(saved, dict) else {})
     except (FileNotFoundError, ValueError):
         pass
+    for key, kind in (("models", list), ("fixes", list), ("names", dict)):      # a hand edit must not break the menu
+        v = s[key]
+        if not isinstance(v, kind) or not all(isinstance(x, str) for x in (v.values() if kind is dict else v)):
+            s[key] = kind()
+    if not _number(s["context"], integer=True) or s["context"] <= 0:
+        s["context"] = None
     return s
 
 
@@ -85,7 +94,7 @@ def save(s):
 
 
 def needs_setup(s):
-    return not (s.get("strata_cmd") and os.path.exists(s["strata_cmd"]) and s.get("profiles"))
+    return not (s.get("strata_cmd") and os.path.exists(s["strata_cmd"]) and s.get("models"))
 
 
 def is_local(host):
@@ -125,6 +134,7 @@ def validate(s):
     check("proxy_port", lambda v: 0 < v < 65536 and v != s.get("port"), integer=True, optional=False)
     check("retries", lambda v: 1 <= v <= 20, integer=True, optional=False)
     check("keepalive_min", lambda v: v >= 0, integer=True, optional=False)
+    check("context", lambda v: v > 0, integer=True)
     lr = s.get("loop_recovery")
     if lr is not None and not (lr is False or lr in ("stop", "recover")):
         bad.append("loop_recovery")
@@ -200,7 +210,20 @@ def config_key(path):
     return "" if k.lower() == "none" else k
 
 
-# ---- profiles = Strata run configs ---------------------------------------------------------------------------
+# ---- Strata's folder -------------------------------------------------------------------------------------------
+def strata_root(strata_cmd):
+    """The Strata Terminal folder (the one with strata.py), as strata.cmd finds it."""
+    here = os.path.dirname(os.path.abspath(strata_cmd))
+    return here if os.path.exists(os.path.join(here, "strata.py")) else os.path.dirname(here)
+
+
+# ---- models and contexts = Strata run configs ------------------------------------------------------------------
+# `strata launch` writes one run config per model and context (compact-128k.json, compact-256k.json). The app shows
+# them as two separate choices: the model ("compact") and the context (128K).
+CONTEXT_FLAGS = ("--max-ctx", "--max-context", "--context", "--ctx")       # each engine spells it its own way
+STANDARD_CONTEXTS = (65536, 131072, 262144)
+
+
 def read_config(path):
     try:
         with open(path, encoding="utf-8-sig") as f:
@@ -210,18 +233,113 @@ def read_config(path):
         return {}
 
 
-def list_profiles(launch_dir):
-    """{id: run config path} of every config `strata launch` wrote (the ones with "args" and "model_name").
-    `*.choices.json` (the launch screens' answers) have no "args" and are left out."""
+def context_label(tokens):
+    """131072 -> "128K", as Strata names them."""
+    if not tokens:
+        return "?"
+    if tokens % 1048576 == 0:
+        return "%dM" % (tokens // 1048576)
+    return "%gK" % (tokens / (1024 if tokens % 1024 == 0 else 1000))
+
+
+def config_context(cfg):
+    """The context of a run config in tokens, or None if its arguments do not say it."""
+    args = [str(a) for a in cfg.get("args") or []]
+    return next((int(b) for a, b in zip(args, args[1:]) if a in CONTEXT_FLAGS and b.isdigit() and int(b)), None)
+
+
+def list_models(launch_dir):
+    """{model id: {context in tokens: run config path}} of every config `strata launch` wrote (the ones with "args"
+    and "model_name"). The id is the file name without its context ("-128k"); a file name that does not end in its
+    own context is an id as it is. `*.choices.json` (the launch screens' answers) have no "args" and are left out."""
     out = {}
-    for p in sorted(glob.glob(os.path.join(launch_dir or "", "*.json"))):
+    for p in sorted(glob.glob(os.path.join(glob.escape(launch_dir or ""), "*.json"))):
         if p.endswith(".choices.json"):
             continue
         c = read_config(p)
-        if c.get("args") and c.get("model_name"):
-            out[os.path.splitext(os.path.basename(p))[0]] = p
+        if not (c.get("args") and c.get("model_name")):
+            continue
+        ctx = config_context(c)
+        model = re.sub("-%s$" % re.escape(context_label(ctx)), "", os.path.basename(p)[:-5], flags=re.I)
+        out.setdefault(model, {}).setdefault(ctx, p)
     return out
 
 
-def config_path(s, pid=None):
-    return os.path.join(s.get("launch_dir") or "", (pid or s.get("active") or "") + ".json")
+def can_derive(found):
+    """Whether another context can be made from a model's run configs `found` ({context: path}). Only for the Qwen4
+    family: its engine shares out the video memory at every start. Other families carry amounts that `strata launch`
+    worked out for that context. (Even for Qwen4, with little memory `strata launch` may choose another K/V format
+    for a bigger context; the copy keeps the one it had.)"""
+    return any(ctx and str(read_config(p).get("arch") or "").startswith("qwen4") for ctx, p in found.items())
+
+
+def resolve(s, model=None):
+    """(run config path, context in tokens or None) that serves `model` (default: the active one) with the chosen
+    context. If that context is not set up, the path is the one `derive_config` writes; where it cannot be made,
+    the nearest context the model has."""
+    model = model or s.get("active") or ""
+    found, want = list_models(s.get("launch_dir")).get(model) or {}, s.get("context")
+    if want in found:
+        return found[want], want
+    if want and can_derive(found):
+        return os.path.join(s["launch_dir"], "%s-%s.json" % (model, context_label(want).lower())), want
+    if not found:
+        return os.path.join(s.get("launch_dir") or "", model + ".json"), None
+    near = min(found, key=lambda c: abs((c or 0) - (want or 131072)))
+    return found[near], near
+
+
+def derive_config(s):
+    """Writes the run config of the active model for the chosen context, from the nearest one it has: the same with
+    another context and its own engine log. Returns its path, or "" if there was nothing to write."""
+    path, ctx = resolve(s)
+    if os.path.exists(path):
+        return ""
+    found = {c: p for c, p in (list_models(s.get("launch_dir")).get(s.get("active")) or {}).items() if c}
+    if not found:
+        return ""
+    cfg = read_config(found[min(found, key=lambda c: abs(c - ctx))])
+    for key in ("args", "user_args", "args_written", "args_derived"):       # Strata compares them: all alike
+        args = cfg.get(key)
+        if isinstance(args, list):
+            cfg[key] = [str(ctx) if i and args[i - 1] in CONTEXT_FLAGS else a for i, a in enumerate(args)]
+    cfg["log"] = path[:-5] + ".engine.log"
+    write_json(path, cfg)
+    return path
+
+
+def contexts(s):
+    """[(tokens, whether it is set up)] to choose from for the active model."""
+    found = list_models(s.get("launch_dir")).get(s.get("active")) or {}
+    more = STANDARD_CONTEXTS if can_derive(found) else ()
+    return [(c, c in found) for c in sorted(set(c for c in found if c) | set(more))]
+
+
+def name_of(s, model):
+    return (s.get("names") or {}).get(model) or model
+
+
+def strata_name(s, model):
+    """The name Strata knows the model by ("model_name"), the same in all its contexts; "" if it has no config."""
+    found = list_models(s.get("launch_dir")).get(model) or {}
+    return next((read_config(p).get("model_name") for p in found.values()), "")
+
+
+def model_named(s, name):
+    """The id of the menu model that a client calls `name` (its name or its id, in any case), or None."""
+    name = str(name or "").strip().lower()
+    for form in (lambda m: name_of(s, m), lambda m: m):
+        for m in s.get("models") or []:
+            if name and form(m).lower() == name:
+                return m
+    return None
+
+
+def bad_names(models, names):
+    """The names that two models would share (or that are another model's id)."""
+    seen, bad = {}, set()
+    for m in models:
+        for n in {m.lower(), (names.get(m) or m).lower()}:
+            if seen.setdefault(n, m) != m:
+                bad.add(n)
+    return sorted(bad)

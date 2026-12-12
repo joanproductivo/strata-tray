@@ -6,6 +6,7 @@ os.environ.setdefault("STRATA_TRAY_DATA", DATA)
 
 import glob, re, unittest
 
+import fixes
 import i18n
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -22,8 +23,10 @@ class Texts(unittest.TestCase):
         for p in glob.glob(os.path.join(HERE, "*.py")):
             with open(p, encoding="utf-8") as f:
                 text = f.read()
-            used |= set(re.findall(r'\bT\("(\w+)"\s*[,)]', text))
+            for pair in re.findall(r'\bT\("(\w+)"(?: if [^"]+ else "(\w+)")?\s*[,)]', text):
+                used |= {k for k in pair if k}
             used |= {"state_" + s for s in ("stopped", "loading", "serving", "idle", "failed", "switching")}
             used |= {"fix_" + s for s in ("applied", "missing", "not_needed", "unknown", "absent")}
+            used |= {p + n for p in ("fix_name_", "fix_why_") for n in fixes.NAMES}
         self.assertEqual(sorted(used - set(i18n.EN)), [])
         self.assertEqual(sorted(set(i18n.EN) - used), [])

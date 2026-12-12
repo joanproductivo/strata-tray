@@ -14,10 +14,16 @@ every turn.
 ## What it does
 
 - **Tray icon** with the state (grey stopped, orange loading, green serving, blue unloaded, red failed) and a menu:
-  Start, Stop, Restart, Model, Status, Settings, Copy the URL, Copy the API key.
-- **Models menu**: the models you pick in Setup (from the ones you set up with `strata launch`). Choosing one while
-  a model is serving stops it and starts the other on the same address, port and key; otherwise it becomes the
-  model for the next Start.
+  Start, Stop, Restart, Model, Context, Status, Settings, Copy the URL, Copy the API key.
+- **Model and context, chosen apart**: the Model menu has the models you pick in Setup (from the ones you set up
+  with `strata launch`), with the name you give each one; the Context menu has the sizes of the chosen model.
+  Changing the model keeps the context, and the other way round. Choosing one while a model is serving stops it
+  and starts again on the same address, port and key; otherwise it is used at the next Start.
+- **New contexts without setting the model up again** (Qwen4 family): 64K, 128K and 256K are always offered. One
+  marked "(new)" is made at the next start from another context of the same model, with the same settings (K/V
+  format, RAM...); if it does not start, set it up with `strata launch`. Other families only offer the
+  contexts you set up, because `strata launch` works out memory amounts for each one. A model that does not have
+  the chosen context uses the nearest one it has.
 - **Address and key at start**: the server listens where you choose (this PC, your LAN, a VPN address such as
   Tailscale) with your API key, passed to `strata serve` when it starts. Strata's files are not rewritten for that.
 - **Optional proxy** (recommended for agents), see below.
@@ -28,7 +34,7 @@ every turn.
 
 - Windows 10 or 11.
 - [Strata Terminal](https://github.com/Niko1221/Strata) (`strata.cmd`), with at least one model set up: run
-  `strata launch` once per model and context size (it downloads, tunes and serves it; close it afterwards).
+  `strata launch` once per model (it downloads, tunes and serves it; close it afterwards).
 - Python 3.10 or newer from [python.org](https://www.python.org/downloads/windows/), with "Add python.exe to PATH".
   The Microsoft Store Python is not supported: it keeps a private copy of AppData, so shortcuts and settings
   would end up where Windows and Strata do not look.
@@ -42,7 +48,7 @@ every turn.
    adds **Strata Tray** to the Start menu. `install.cmd -Desktop` also adds a desktop shortcut.
 3. Open **Strata Tray** from the Start menu. The first time it opens **Setup**:
    - where `strata.cmd` is (found automatically when it is on the PATH or in `%LOCALAPPDATA%\Strata`),
-   - which models go in the menu,
+   - which models go in the menu, and the name clients ask for each one by,
    - the address to listen on and the port,
    - whether to use the proxy,
    - the API key: keep the one Strata already has for those models (clients keep working) or make a new one.
@@ -58,7 +64,7 @@ In the tray menu use **Copy the URL** and **Copy the API key**. Any OpenAI-compa
 ```
 Base URL:  http://<address>:<port>/v1       (the proxy port when the proxy is on)
 API key:   the copied key (Authorization: Bearer ... or x-api-key)
-Model:     any name; or a model id from /v1/models to switch to that model
+Model:     any name; or one from /v1/models to switch to that model (with the context chosen in the app)
 ```
 
 ## The proxy
@@ -76,7 +82,7 @@ The proxy sits in front of Strata and:
   prompt, a long tool call), so it does not drop the connection; while it switches models it sends nothing;
 - tells Strata at once when the client goes away, so the graphics card does not work for nobody; and if Strata
   stops half-way, the client gets an error, never half a tool call;
-- lists the models of the menu in `GET /v1/models`, and loads the one a request names (it waits for the requests
+- lists the models of the menu by name in `GET /v1/models`, and loads the one a request names (it waits for the requests
   in flight, switches, and goes on). Any other model name is served by the loaded model;
 - optionally (off by default) fixes Chinese/Japanese/Korean words that the model slips into text in another
   language, asking the same model for the right word. That extra request makes Strata lose the conversation it
@@ -104,22 +110,32 @@ the copy, or set the model up again with `strata launch`.
 
 Engine flags (`--ram-budget-mib`, `--vram-reserve`...) are not settings of this app: they depend on the model
 family and the hardware. Strata applies the `user_args` list of the run config on top of its own arguments, so
-that is the place for them, for example `"user_args": ["--ram-budget-mib", "8000"]`.
+that is the place for them, for example `"user_args": ["--vram-reserve", "960"]`. `--ram-budget-mib` needs the fix
+below: without it Strata leaves that flag out for Qwen4.
 
-## Optional fix for Qwen4 (Status window)
+## Optional fixes for Qwen4 (Status window)
 
-With a thinking budget, when Strata cuts the thinking it closes it with a line ending in `\n</think>\n\n`. Qwen4's
-chat template writes past turns as `<think>...</think>answer` without those line breaks, so after every cut the
-next turn does not match and the whole conversation is read again. Strata's pull request
-[#8562](https://github.com/Niko1221/Strata/pull/8562) changes that line for Qwen4; until a release includes it,
-the Status window can apply the same change to your Strata installation (`serve\server.py`):
+The Status window can change one line of your Strata installation for each of these:
 
-- it asks first, keeps a copy (`server.py.strata-tray.orig`) and can be removed with one click;
-- if your Strata version already has its own fix, or that code changed, it does nothing;
-- `strata update` replaces the file: apply it again after updating, and restart the model.
+- **Thinking wrap-up** (`serve\server.py`). With a thinking budget, when Strata cuts the thinking it closes it with a
+  line ending in `\n</think>\n\n`. Qwen4's chat template writes past turns as `<think>...</think>answer` without
+  those line breaks, so after every cut the next turn does not match and the whole conversation is read again.
+  Strata's pull request [#8562](https://github.com/Niko1221/Strata/pull/8562) changes that line for Qwen4; this is
+  the same change.
+- **RAM budget** (`strata_control\qwen4_family.py`). The Qwen4 engine takes `--ram-budget-mib`, how much RAM it may
+  pin for the model, but `strata serve` leaves it out of its start. On a PC with little RAM (seen with 16 GB) the
+  engine may then fail to start with "could not pin RAM". The fix lets the flag through; it does nothing unless the
+  run config has it, for example `"user_args": ["--ram-budget-mib", "5000"]`.
 
-Also from a console: `python fixes.py status|apply|revert`. Revert takes the line back to Strata's original, which
-removes the fix and nothing else.
+For both:
+
+- the app asks first, keeps a copy (`<file>.strata-tray.orig`) and removes the fix with one click;
+- if your Strata version already has its own, or that code changed, it does nothing;
+- `strata update` replaces the files: the app puts the fixes you applied with it back the next time it starts a
+  model, and says so if it cannot. Remove a fix in the Status window to stop that.
+
+Also from a console: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert ram_budget`.
+Removing a fix takes out those lines and nothing else.
 
 ## Security
 
