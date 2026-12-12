@@ -11,6 +11,7 @@ import system
 from i18n import T
 
 _MUTEX = None
+CRASH_AGAIN_S = 1800        # a server that ends on its own twice within this time is not started again
 
 
 class App:
@@ -27,6 +28,10 @@ class App:
         self._ka_stop = None
         self._job = threading.Lock()            # held while a start, stop or switch of this tray runs
         self.status_win = None
+        self.build = S.build()
+        self.old_proxy = None                   # whether the proxy has to be replaced; None = not looked yet
+        self.crashes, self.crash_at = set(engine.crashes()), 0
+        self.failure = engine.load_failure()
 
     # ----- state ------------------------------------------------------------------------------------------------
     def set(self, state, detail=""):
@@ -37,24 +42,37 @@ class App:
 
     def watch(self):
         """Background thread: keeps the state up to date."""
-        last_proxy = 0
+        last_proxy = quiet = 0
         while True:
             try:
                 if self.state != "loading":
                     self.s = S.load()
+                if self.old_proxy is None:
+                    self.old_proxy = system.proxy_is_old(self.build)
+                self.look_for_crash()
+                self.look_for_failure()
                 if time.time() - last_proxy > 15:
                     last_proxy = time.time()
                     if system.watch_proxy(self.s) == "relaunched":
                         self.note(T("proxy_relaunched", port=self.s["proxy_port"]))
                 if self.state != "loading" and engine.SwitchLock.busy():
+                    quiet = 0
                     self.set("switching", T("switch_by_app"))
                     time.sleep(3)
                     continue
                 what, m = engine.probe(self.s, 4)
                 live = (m or {}).get("live") or {}
+                idle = what == "closed" or live.get("state") in ("idle", "unloaded")
+                quiet = quiet + 1 if idle and not self._job.locked() else 0
+                if self.old_proxy and quiet > 1:        # nobody is being served: the new code takes over
+                    with engine.SwitchLock(0) as mine:
+                        if mine:
+                            self.replace_proxy()
                 if self._job.locked():
                     pass                        # the job says its own state
                 elif what == "strata" and live.get("state") == "unloaded":
+                    if self.state == "serving" and S.read_config(S.resolve(self.s)[0]).get("idle_unload_s") == 0:
+                        self.note(T("engine_gone"))     # it is never unloaded for being idle
                     self.set("idle", T("unloaded"))
                 elif what == "strata":
                     tok = live.get("tok_s")
@@ -67,6 +85,43 @@ class App:
             except Exception:
                 pass
             time.sleep(5)
+
+    def look_for_crash(self):
+        """The server ended and nobody stopped it: says so, and starts it again unless it has just done the same. If
+        a request came first, the proxy found it and is already loading it."""
+        with engine.SwitchLock(0) as mine:
+            found = engine.check_crash() if mine and not self._job.locked() else ""
+        new = {found} - {""} | set(engine.crashes()) - self.crashes
+        if not new:
+            return
+        self.crashes |= new
+        again = time.time() - self.crash_at < CRASH_AGAIN_S
+        self.crash_at, name = time.time(), os.path.basename(found or max(new))
+        if found and again:
+            self.set("failed", T("crashed_again", file=name))
+            return self.note(self.detail)
+        self.note(T("crashed", file=name))
+        if found:
+            self.job(self.do_start)
+
+    def look_for_failure(self):
+        """A request asked for a model and the proxy could not load it. The same reason is told once in a while."""
+        failure = engine.load_failure()
+        if failure == self.failure or self._job.locked():
+            return
+        (when, why), (before, same) = failure, self.failure
+        self.failure = failure
+        if engine.stopped_by_hand() or engine.port_open(self.s["listen"], self.s["port"]):
+            return
+        self.set("failed", T("switch_failed", why=why))
+        if why != same or when - before > CRASH_AGAIN_S:
+            self.note(self.detail)
+
+    def replace_proxy(self):
+        self.old_proxy = False
+        system.close_proxies()
+        if self.s.get("proxy"):
+            system.launch_proxy()
 
     # ----- actions ----------------------------------------------------------------------------------------------
     def run(self, f):
@@ -113,21 +168,33 @@ class App:
 
     def do_start(self):
         self.say(T("preparing"))
-        return engine.start(S.load(), self.say)
+        engine.set_stopped(False)
+        with engine.SwitchLock():               # a request can have asked the proxy for it in the meantime
+            s = S.load()
+            if engine.probe(s)[0] in ("strata", "silent"):
+                return True, T("already_loaded")
+            return engine.start(s, self.say)
 
     def do_restart(self):
         self.say(T("stopping"))
-        with engine.SwitchLock():
+        with engine.SwitchLock():               # held until it serves: no request loads it half-way
             engine.stop(S.load())
-        return (False, T("cancelled")) if engine.CANCEL.is_set() else self.do_start()
+            return (False, T("cancelled")) if engine.CANCEL.is_set() else self.do_start()
 
     def do_stop(self):
         engine.CANCEL.set()                     # a job that is running gives up...
         self.set("loading", T("stopping"))
+        try:
+            engine.set_stopped(True)            # ...also a load that a request asked the proxy for...
+        except OSError:
+            pass                                # (tried again below)
+        if self.old_proxy:
+            self.replace_proxy()                # ...which an old version does not know
         with self._job:                         # ...and no other begins until this ends
             try:
                 with engine.SwitchLock():
                     busy = engine.stop(S.load())
+                    engine.set_stopped(True)    # a Start pressed just before Stop may have taken it away
                 names = ", ".join(engine.program_name(c) for _pid, c in busy)
                 text = T("port_busy", port=self.s["port"], who=names) if busy else T("stopped_note")
                 self.set("stopped")
@@ -154,6 +221,7 @@ class App:
             self.note(T("model_next_start", name=self.serving_what(new)))
             return None, ""
         self.say(T("switching_to", name=self.serving_what(new)))
+        engine.set_stopped(False)
         return engine.switch(choice, self.say)
 
     def toggle_autostart(self, *_):
@@ -235,7 +303,7 @@ class App:
             # pystray runs the default item on a click on the icon even when it is disabled
             I(T("start"), lambda: self.job(self.do_start), enabled=ready and not serving and not busy,
               default=ready and not serving and not busy),
-            I(T("stop"), lambda: self.run(self.do_stop), enabled=serving or self.state == "loading"),
+            I(T("stop"), lambda: self.run(self.do_stop), enabled=serving or busy),
             I(T("restart"), lambda: self.job(self.do_restart), enabled=serving and not busy),
             I(T("model"), M(*models) if models else M(I(T("no_models"), None, enabled=False))),
             I(T("context"), M(*contexts) if contexts else M(I(T("no_contexts"), None, enabled=False))),
@@ -290,6 +358,10 @@ def main():
         messagebox.showinfo(system.NAME, T("already_open"))
         r.destroy()
         return 0
+    try:
+        engine.new_session()
+    except OSError:
+        pass                                    # in use by the proxy at this moment
     app = App()
     app.restart_keepalive()
     threading.Thread(target=app.watch, daemon=True).start()

@@ -79,6 +79,12 @@ class Settings(unittest.TestCase):
         s = S.load()
         self.assertEqual([s[k] for k in ("context", "names", "models", "fixes", "port")], [None, {}, [], [], 5])
 
+    def test_what_status_shows(self):
+        self.assertEqual(S.ram_budget({"args": ["--ram-budget-mib", "1"], "user_args": ["--ram-budget-mib", 2]}), "2")
+        self.assertIsNone(S.ram_budget({"args": ["--ctx", "1"]}))
+        self.assertEqual(S.strata_version(""), "?")
+        self.assertTrue(S.build().startswith(S.VERSION + "-") and S.build() == S.build())
+
     def test_names(self):
         s = dict(S.DEFAULTS, models=["a", "b"], names={"a": "Qwen4-Compact"})
         self.assertEqual([S.model_named(s, n) for n in ("qwen4-compact", " A ", "b", "a-128k", "", None, 7)],

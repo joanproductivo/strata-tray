@@ -4,7 +4,7 @@ DATA = tempfile.mkdtemp(prefix="strata-tray-test-")       # never the app's own 
 atexit.register(shutil.rmtree, DATA, True)
 os.environ.setdefault("STRATA_TRAY_DATA", DATA)
 
-import sys, time, types, unittest
+import sys, threading, time, types, unittest
 from unittest import mock
 
 import engine
@@ -39,6 +39,11 @@ class Tray(unittest.TestCase):
                   mock.patch.object(S, "needs_setup", lambda s: False),
                   mock.patch.object(engine, "gpu_others", lambda: []),
                   mock.patch.object(engine, "stop", lambda s: self.stopped),
+                  mock.patch.object(engine, "probe", lambda *a: ("closed", None)),
+                  # never the proxy of the app in use: it runs from this same folder
+                  mock.patch.object(system, "proxy_processes", lambda: []),
+                  mock.patch.object(system, "close_proxies"), mock.patch.object(system, "launch_proxy"),
+                  mock.patch.object(engine.SwitchLock, "NAME", "Local\\StrataTrayTest"),
                   mock.patch.object(engine, "start", self.start)):
             p.start()
             self.addCleanup(p.stop)
@@ -48,6 +53,7 @@ class Tray(unittest.TestCase):
                                                            "arch": "qwen4exp_q4_lite"})
         S.save(dict(S.DEFAULTS, launch_dir=d, models=["a", "b"], names={"a": "Mine"}, active="a", context=131072))
         import app
+        engine.set_stopped(False)
         self.app = app.App()
         self.load_s = 0.3
 
@@ -83,6 +89,52 @@ class Tray(unittest.TestCase):
         time.sleep(0.1)
         self.app.do_stop()
         self.assertEqual((self.app.state, self.notes), ("stopped", [T("stopped_note")]))
+        self.assertTrue(engine.stopped_by_hand())
+        with mock.patch.object(engine, "probe", lambda *a: ("closed", None)):
+            self.app.switch({"active": "b"})                # only a choice for the next Start
+        self.assertTrue(engine.stopped_by_hand())
+        self.load_s = 0
+        self.click()
+        self.wait("serving")
+        self.assertFalse(engine.stopped_by_hand())
+
+    def crash(self, n, found=True):
+        with mock.patch.object(engine, "check_crash", lambda: "crash-%d.log" % n if found else ""), \
+                mock.patch.object(engine, "crashes", lambda: ["crash-%d.log" % i for i in range(n + 1)]):
+            self.app.look_for_crash()
+
+    def test_a_crash_is_told_and_started_again_once(self):
+        self.app.crashes = {"crash-0.log", "crash-9.log"}   # 9: the clock was set back
+        self.crash(0, found=False)
+        self.assertEqual(self.notes, [])
+        self.crash(1, found=False)                          # the proxy found it first and is loading the model
+        self.assertEqual((self.notes, self.starts), ([T("crashed", file="crash-1.log")], []))
+        self.app.crash_at = 0
+        self.crash(2)
+        self.wait("serving")
+        self.crash(3)
+        self.assertEqual((self.app.state, self.starts), ("failed", ["a"]))
+        self.assertEqual(self.notes[-1], T("crashed_again", file="crash-3.log"))
+
+    def test_start_keeps_a_model_that_a_request_loaded(self):
+        with mock.patch.object(engine, "probe", lambda *a: ("strata", {})):
+            self.assertEqual(self.app.do_start(), (True, T("already_loaded")))
+        self.assertEqual(self.starts, [])
+
+    def test_restart_holds_the_lock_until_it_serves(self):
+        free = []
+
+        def look():
+            free.append(not engine.SwitchLock.busy())
+
+        def stop(s):
+            t = threading.Thread(target=look)
+            t.start()
+            t.join()
+        with mock.patch.object(engine, "stop", stop), \
+                mock.patch.object(engine, "start", lambda s, say: (stop(s), (True, "ready"))[1]):
+            self.assertEqual(self.app.do_restart(), (True, "ready"))
+        self.assertEqual(free, [False, False])
 
     def test_stop_ends_the_wait_for_the_address(self):
         self.app.s = dict(self.app.s, listen="192.0.2.1")                 # an address this PC never has
@@ -150,6 +202,66 @@ class Tray(unittest.TestCase):
         self.stopped = [(7, r'"C:\node\node.exe" x')]
         self.app.do_stop()
         self.assertIn("node.exe", self.notes[-1])
+
+    def test_a_proxy_of_other_code_is_old(self):
+        with mock.patch.object(system, "proxy_processes", lambda: [(7, 50)]):
+            for info, old in (({}, True), ({"pid": 7, "build": "x"}, True), ({"pid": 8, "build": self.app.build}, True),
+                              ({"pid": 7, "build": self.app.build}, False)):
+                S.write_json(system.PROXY_INFO, info)
+                self.assertIs(system.proxy_is_old(self.app.build), old, info)
+        with mock.patch.object(system, "proxy_processes", lambda: []):
+            self.assertFalse(system.proxy_is_old("x"))
+
+    def watch(self, *seen):
+        """Runs the watcher over what probe() sees, one loop each."""
+        seen = list(seen)
+
+        class Done(BaseException):
+            pass
+
+        def probe(*_):
+            if not seen:
+                raise Done
+            return seen.pop(0)
+        with mock.patch.object(engine, "probe", probe), mock.patch("time.sleep"), \
+                mock.patch.object(system, "watch_proxy", lambda s: "alive"):
+            self.assertRaises(Done, self.app.watch)
+
+    def test_an_old_proxy_gives_way_when_nobody_is_served(self):
+        S.save(dict(S.load(), proxy=True))
+        busy, idle = [("strata", {"live": {"state": x}}) for x in ("generating", "idle")]
+        with mock.patch.object(system, "proxy_is_old", lambda b: True), \
+                mock.patch.object(system, "close_proxies") as close, \
+                mock.patch.object(system, "launch_proxy") as launch:
+            self.watch(busy, idle, busy, idle)
+            close.assert_not_called()
+            self.app.old_proxy = None
+            self.watch(idle, idle, idle)
+            self.assertEqual((close.call_count, launch.call_count), (1, 1))
+            self.app.old_proxy = True                       # Stop does not wait: an old one would load it again
+            self.app.do_stop()
+            self.assertEqual((close.call_count, launch.call_count), (2, 2))
+            self.app.old_proxy, self.app.s = True, dict(self.app.s, proxy=False)
+            self.app.replace_proxy()
+            self.assertEqual((close.call_count, launch.call_count), (3, 2))
+
+    def test_a_load_for_a_request_that_fails_is_told(self):
+        with mock.patch.object(engine, "port_open", lambda *a: False):
+            for n, why in enumerate(("no config", "no config", "no key")):
+                S.write_text(engine.LOAD_FAILED, why)
+                os.utime(engine.LOAD_FAILED, (1000 + n, 1000 + n))
+                self.watch(("closed", None))
+                self.assertEqual(self.app.state, "failed")
+        self.assertEqual(self.notes, [T("switch_failed", why=w) for w in ("no config", "no key")])
+
+    def test_an_engine_that_goes_away_is_told(self):
+        serving, gone = [("strata", {"live": {"state": x}}) for x in ("generating", "unloaded")]
+        self.watch(serving, gone)                           # Strata may unload it when idle: nothing strange
+        self.assertEqual(self.notes, [])
+        path = S.resolve(self.app.s)[0]
+        S.write_json(path, dict(S.read_config(path), idle_unload_s=0))
+        self.watch(serving, gone, gone)
+        self.assertEqual(self.notes, [T("engine_gone")])
 
     def test_setup_closes_the_old_proxy(self):
         old = dict(S.load(), listen="0.0.0.0", proxy=True)

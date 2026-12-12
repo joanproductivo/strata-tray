@@ -4,7 +4,7 @@ The address, port and API key are passed when the server starts (`strata serve -
 the app never rewrites them in Strata's run config. The run config is only written for the fine-tuning settings the
 person set explicitly in the app (everything else stays as Strata wrote it), and created for a context that the
 model does not have yet (settings.derive_config)."""
-import ctypes, http.client, json, os, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
+import ctypes, glob, http.client, json, os, shutil, socket, subprocess, threading, time, urllib.error, urllib.request
 from ctypes import wintypes
 
 import fixes
@@ -19,7 +19,70 @@ PIDFILE = os.path.join(S.DATA, "engine.pid")
 START_TIMEOUT_S = 300
 SYSTEM32 = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
 POWERSHELL = os.path.join(SYSTEM32, "WindowsPowerShell", "v1.0", "powershell.exe")
+STOPPED = os.path.join(S.DATA, "stopped")
+LOAD_FAILED = os.path.join(S.DATA, "load-failed.txt")
+CRASH_LOGS = 5                   # outputs of servers that ended on their own that are kept
 CANCEL = threading.Event()       # set by Stop: a start (or the wait for the address) gives up. The tray clears it
+
+
+# ---- Stop and crashes -------------------------------------------------------------------------------------------
+def set_stopped(on):
+    """Stop was pressed: until the person presses Start (or opens the app again) no request starts the model. A
+    file, so that the proxy sees it too."""
+    if on:
+        S.write_text(STOPPED, "")
+    elif os.path.exists(STOPPED):
+        os.remove(STOPPED)
+
+
+def stopped_by_hand():
+    return os.path.exists(STOPPED)
+
+
+def cancelled():
+    """Whether a start has to give up: also the ones of the proxy, which is another process."""
+    return CANCEL.is_set() or stopped_by_hand()
+
+
+def new_session():
+    """When the tray opens: forgets a Stop, and a server that ended while nobody was looking (the PC was turned off
+    with the model loaded)."""
+    set_stopped(False)
+    pid, born = _saved()
+    if pid and created(pid) != born:
+        os.remove(PIDFILE)
+
+
+def check_crash():
+    """If the server this app started is gone and nobody stopped it: keeps its output (the next start writes over
+    last-start.log) and returns the path, data\\crash-<time>.log. Otherwise "". Call it with SwitchLock held: stop()
+    takes PIDFILE away before it lets go."""
+    pid, born = _saved()
+    if not pid or born is None or created(pid) == born:
+        return ""
+    os.remove(PIDFILE)
+    kept = os.path.join(S.DATA, time.strftime("crash-%Y%m%d-%H%M%S.log"))
+    try:
+        shutil.copyfile(LAST_START, kept)
+        for old in crashes()[:-CRASH_LOGS]:
+            os.remove(old)
+    except OSError:
+        pass                    # a full disk: it is a crash all the same
+    return kept
+
+
+def crashes():
+    """The paths of the kept outputs, the oldest first."""
+    return sorted(glob.glob(os.path.join(glob.escape(S.DATA), "crash-*.log")))
+
+
+def load_failure():
+    """(when, why) of the last load for a request that failed; the proxy writes it. (0, "") if there is none."""
+    try:
+        with open(LOAD_FAILED, encoding="utf-8") as f:
+            return os.path.getmtime(LOAD_FAILED), f.read()
+    except (OSError, ValueError):
+        return 0, ""
 
 
 # ---- the run config: what the app wants in it ---------------------------------------------------------------
@@ -323,11 +386,12 @@ def hint_from_log():
 
 
 def start(s, say=lambda text: None):
-    """Starts the active model with the chosen context. Returns (ok, message). The tray's Stop sets CANCEL to end
-    it."""
+    """Starts the active model with the chosen context. Returns (ok, message). The tray's Stop ends it
+    (see cancelled)."""
     with SwitchLock() as mine:
         if not mine:
             return False, T("busy")
+        check_crash()
         if not os.path.exists(s.get("strata_cmd") or ""):
             return False, T("no_strata")
         bad = S.validate(s)
@@ -361,7 +425,7 @@ def start(s, say=lambda text: None):
             busy = stop(s)
             if busy:
                 return False, T("port_busy", port=s["port"], who=", ".join(program_name(c) for _, c in busy))
-            if CANCEL.is_set():
+            if cancelled():
                 return False, T("cancelled")
             try:
                 os.remove(READY)
@@ -382,7 +446,7 @@ def start(s, say=lambda text: None):
             S.write_json(PIDFILE, {"pid": p.pid, "created": created(p.pid)})
             say(T("attempt", n=attempt, of=retries))
             t0, pinned = time.time(), False
-            while time.time() - t0 < START_TIMEOUT_S and not CANCEL.is_set():
+            while time.time() - t0 < START_TIMEOUT_S and not cancelled():
                 if os.path.exists(READY) and os.path.getsize(READY) > 0:
                     return True, T("ready_in", s=time.time() - t0) + lost
                 if p.poll() is not None:
@@ -391,7 +455,7 @@ def start(s, say=lambda text: None):
                     pinned = True          # the engine hangs when the driver cannot pin its RAM: retry now
                     break
                 time.sleep(0.5)
-            if CANCEL.is_set():
+            if cancelled():
                 stop(s)
                 return False, T("cancelled")
             say(T("attempt_failed", n=attempt) + (" (could not pin RAM)" if pinned else ""))
@@ -408,6 +472,7 @@ def switch(choice, say=lambda text: None):
         s = S.load()
         if dict(s, **choice) == s and port_open(s["listen"], s["port"]):
             return True, T("already_loaded")
+        check_crash()
         stop(s)                                 # it can take minutes: the settings may have changed meanwhile
         new = dict(S.load(), **choice)
         S.save(new)

@@ -12,6 +12,9 @@ import fixes
 import settings as S
 
 
+engine.SwitchLock.NAME = "Local\\StrataTrayTest"        # not the one of the app in use
+
+
 def text(p):
     with open(p, encoding="utf-8") as f:
         return f.read()
@@ -179,6 +182,58 @@ class Processes(unittest.TestCase):
         self.assertIsNotNone(self.other.wait(10))
 
 
+class Crashes(unittest.TestCase):
+    def setUp(self):
+        for p in engine.crashes():
+            os.remove(p)
+        self.addCleanup(engine.set_stopped, False)
+        with open(engine.LAST_START, "w") as f:
+            f.write("its last words")
+
+    def server(self, alive):
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(%d)" % (60 if alive else 0)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        S.write_json(engine.PIDFILE, {"pid": p.pid, "created": engine.created(p.pid) or 1})
+        if not alive:
+            p.wait()
+
+    def test_a_server_that_is_gone_is_a_crash_once(self):
+        self.server(True)
+        self.assertFalse(engine.check_crash())
+        self.server(False)
+        kept = engine.check_crash()
+        self.assertEqual((text(kept), engine.crashes()), ("its last words", [kept]))
+        self.assertFalse(engine.check_crash())
+        self.server(False)
+        with mock.patch("shutil.copyfile", side_effect=OSError("disk full")):
+            self.assertTrue(engine.check_crash())
+
+    def test_only_the_last_outputs_are_kept(self):
+        for n in range(7):
+            open(os.path.join(S.DATA, "crash-20200101-00000%d.log" % n), "w").close()
+        self.server(False)
+        engine.check_crash()
+        self.assertEqual(len(engine.crashes()), engine.CRASH_LOGS)
+
+    def test_stop_is_not_a_crash(self):
+        self.server(True)
+        with mock.patch.object(engine, "port_open", lambda *a: False), \
+                mock.patch.object(engine, "listeners", lambda p: []):
+            engine.stop(dict(S.DEFAULTS))
+        self.assertFalse(engine.check_crash())
+
+    def test_opening_the_tray_forgets(self):
+        engine.set_stopped(True)
+        self.server(False)                      # the PC was turned off with the model loaded
+        engine.new_session()
+        self.assertFalse(engine.stopped_by_hand() or engine.check_crash())
+        self.server(True)                       # the tray was closed and the model kept serving
+        engine.new_session()
+        self.assertTrue(os.path.exists(engine.PIDFILE))
+        os.remove(engine.PIDFILE)
+
+
 class Start(unittest.TestCase):
     def setUp(self):
         self.cfg = config()
@@ -228,6 +283,7 @@ class Start(unittest.TestCase):
             f.write(fixes.ANCHOR + "\n")
         s = dict(self.s, context=262144, fixes=["ram_budget", "wrap_up"], retries=1, port=1)
         engine.CANCEL.clear()
+        engine.set_stopped(False)
         with mock.patch.dict(os.environ, STRATA_PYTHON=sys.executable), warnings.catch_warnings():
             warnings.simplefilter("ignore", ResourceWarning)            # start() leaves the server running
             ok, msg = engine.start(s)
@@ -240,6 +296,20 @@ class Start(unittest.TestCase):
         self.assertNotIn(engine.T("fix_name_ram_budget"), msg)
         self.assertIn(fixes.ADDED, text(family))
         self.assertIn('"262144"', text(self.cfg.replace("128k", "256k")))
+
+    def test_stop_ends_a_load_of_another_process(self):
+        """Stop in the tray while the proxy is loading: only the file tells it."""
+        with open(os.path.join(os.path.dirname(self.cmd), "strata.py"), "w") as f:
+            f.write("import time\ntime.sleep(60 if 'serve' in __import__('sys').argv else 0)\n")
+        engine.CANCEL.clear()
+        engine.set_stopped(False)
+        self.addCleanup(engine.set_stopped, False)
+        t0 = time.time()
+        with mock.patch.dict(os.environ, STRATA_PYTHON=sys.executable), warnings.catch_warnings():
+            warnings.simplefilter("ignore", ResourceWarning)
+            say = lambda text: engine.set_stopped(True) if text.startswith(engine.T("attempt", n=1, of=3)) else None
+            self.assertEqual(engine.start(dict(self.s, port=1), say), (False, engine.T("cancelled")))
+        self.assertLess(time.time() - t0, 50)
 
     def test_bad_key_is_refused(self):
         S.write_key(self.s, "a,b")

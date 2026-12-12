@@ -6,6 +6,7 @@ import settings as S
 from i18n import T
 
 PROXY_PY = os.path.join(S.HERE, "proxy.py")
+PROXY_INFO = os.path.join(S.DATA, "proxy.json")       # the running proxy: {"pid", "build"}
 APP_PY = os.path.join(S.HERE, "app.py")
 ICON = os.path.join(S.DATA, "icon.ico")
 NAME = "Strata Tray"
@@ -96,6 +97,13 @@ def launch_proxy():
     subprocess.Popen([pythonw(), PROXY_PY], cwd=S.HERE, close_fds=True,
                      creationflags=engine.NO_WINDOW | DETACHED | engine.NEW_GROUP,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def proxy_is_old(build):
+    """Whether the proxy that runs is of other code than `build`: the app was updated, and quitting the tray leaves
+    the proxy working."""
+    pids, info = [pid for pid, _age in proxy_processes()], S.read_config(PROXY_INFO)
+    return bool(pids) and not (info.get("pid") in pids and info.get("build") == build)
 
 
 def watch_proxy(s):

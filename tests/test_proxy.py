@@ -7,6 +7,7 @@ os.environ.setdefault("STRATA_TRAY_DATA", DATA)
 import copy, http.server, json, socket, threading, time, unittest, unittest.mock
 
 import cjk
+import engine
 import memory
 import proxy
 import settings as S
@@ -195,6 +196,50 @@ class Http(unittest.TestCase):
         self.assertEqual((self.sent, self.switched), ([], []))
         code, body = self.call("GET", "/v1/models", **{"x-api-key": "sk-k", "Authorization": ""})
         self.assertEqual((code, [m["id"] for m in json.loads(body)["data"]]), (200, ["p1", "Mine"]))
+
+    def test_models_say_their_context(self):
+        for m in json.loads(self.call("GET", "/v1/models")[1])["data"]:
+            self.assertEqual((m["context_length"], m["max_model_len"]), (131072, 131072))      # 256K is not set up
+        for name in ("mine", "P2", "%4dine/"):
+            code, body = self.call("GET", "/v1/models/" + name)
+            self.assertEqual((code, json.loads(body)["id"], json.loads(body)["context_length"]), (200, "Mine", 131072))
+        self.assertEqual(self.call("GET", "/v1/models/mine", Authorization="")[0], 401)
+        self.assertEqual(self.sent, [])
+        self.call("GET", "/v1/models/other")                        # Strata's own name, or unknown: Strata says
+        self.assertEqual(self.sent[-1][1], "/v1/models/other")
+
+    def test_after_stop_no_request_starts_the_model(self):
+        self.addCleanup(engine.set_stopped, False)
+        self.px.switcher = proxy.Switcher()
+        up = [False]
+        with unittest.mock.patch.object(engine, "port_open", lambda *a: up[0]), \
+                unittest.mock.patch.object(engine, "switch", return_value=(True, "")) as switch:
+            engine.set_stopped(True)
+            for model in ("p1", "p2", "x"):
+                code, body = self.chat(model)
+                self.assertEqual((code, engine.T("stopped_for_requests") in json.loads(body)["error"]["message"]),
+                                 (503, True))
+            up[0] = True                                            # started outside the app: served, not replaced
+            self.assertEqual([self.chat(m)[0] for m in ("p1", "x", "p2")], [200, 200, 503])
+            switch.assert_not_called()
+            engine.set_stopped(False)
+            up[0] = False
+            self.assertEqual(self.chat("p1")[0], 200)
+            switch.assert_called_once_with({"active": "p1"})
+            switch.return_value = (False, "why")
+            self.assertEqual((self.chat("p1")[0], engine.load_failure()[1]), (503, "why"))
+        self.assertEqual(self.px.switcher.active, 0)
+
+    def test_the_log_says_how_it_went(self):
+        self.answer = [event({"role": "assistant"}), 0.3, event({"content": "a"}), event(finish_reason="stop"), DONE]
+        good = r"stream p1: 1 messages.* 0\.\d s \(first at 0\.[3-9] s\), end stop"
+        for status, call, want in ((200, self.stream, good),
+                                   (400, self.stream, "stream p1: .*, end HTTP 400"),
+                                   (400, self.chat, "whole p1: .*, end HTTP 400")):
+            self.status = status
+            call()
+            with open(proxy.LOG, encoding="utf-8") as f:
+                self.assertRegex(f.readlines()[-1], want)
 
     def test_wrong_key_is_answered_before_the_body_comes(self):
         sock = self.open("POST", "/v1/chat/completions", Authorization="", **{"Content-Length": str(100 << 20)})

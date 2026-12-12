@@ -9,7 +9,8 @@ back as it was before passing the request on. The client still sees what it was 
 Also:
   * GET /v1/models lists the models of the app's menu by the name the person gave them; a request for another one
     loads it first (it waits for the requests in flight), with the context chosen in the app. Any other model name
-    is served by the loaded model.
+    is served by the loaded model. The list says the context of each model, and /v1/models/<name> gives one.
+  * After Stop in the tray no request starts the model: they get a 503 that says so, until Start.
   * In a streamed answer, a ": keep-alive" comment goes out whenever nothing else has for a few seconds (a long
     prompt, a long tool call that is held back), so clients do not drop the connection.
   * When the client goes away, the connection to Strata is cut, so it does not generate for nobody.
@@ -21,12 +22,14 @@ DELETE or OPTIONS request is passed through unchanged (streamed). Without the AP
 before its body is read.
 The log (data\\proxy.log) has counters per request and, with the CJK fix on, the fragments it replaced.
 """
-import hmac, http.client, http.server, json, os, socketserver, threading, time
+import hmac, http.client, http.server, json, os, socketserver, threading, time, urllib.parse
 
 import cjk
 import engine
 import settings as S
+from i18n import T
 from memory import Memory, calls, fingerprint
+from system import PROXY_INFO
 from upstream import ClientGone, Reader, dumps, hung_up, unavailable
 
 LOG = os.path.join(S.DATA, "proxy.log")
@@ -62,7 +65,10 @@ class Switcher:
             while self.switching:
                 self.c.wait()
             s = S.load()
-            needed = bool(model) and (s.get("active") != model or not engine.port_open(s["listen"], s["port"]))
+            up = engine.port_open(s["listen"], s["port"])
+            needed = bool(model) and (s.get("active") != model or not up)
+            if (needed or not up) and engine.stopped_by_hand():
+                return False, T("stopped_for_requests")
             if not needed:
                 self.active += 1
                 return True, ""
@@ -76,6 +82,11 @@ class Switcher:
         except Exception as e:
             ok, msg = False, repr(e)
         log("model switch %s -> %s: %s, %s (%.0f s)" % (old, model, ok, msg, time.time() - t0))
+        if not ok and not engine.stopped_by_hand():
+            try:
+                S.write_text(engine.LOAD_FAILED, msg)       # the tray says it
+            except OSError:
+                pass
         with self.c:
             self.switching = False
             if ok:
@@ -236,9 +247,16 @@ def make_handler(px):
                 log("%s %s: the client left: %s" % (self.command, self.path.split("?")[0], e))
 
         def do_GET(self):
-            if self.path.split("?")[0].rstrip("/").endswith("/models"):
+            head, sep, name = self.path.split("?")[0].rstrip("/").rpartition("/models")
+            if sep and not name:
                 return self._safe(self._models)
+            if sep and name[0] == "/":
+                return self._safe(lambda: self._one_model(urllib.parse.unquote(name[1:])))
             self._safe(self._pass)
+
+        def _one_model(self, name):
+            model = S.model_named(S.load(), name)
+            return self._models(model) if model else self._pass()
 
         def do_DELETE(self):
             self._safe(self._delete)
@@ -287,13 +305,20 @@ def make_handler(px):
         def do_POST(self):
             self._safe(self._post)
 
-        def _models(self):
+        def _models(self, only=None):
+            """The models of the menu, or `only` that one."""
             if not key_ok(self.headers, px.local):
                 return self._refuse()
             s = S.load()
-            alive = engine.port_open(s["listen"], s["port"])
-            data = [{"id": S.name_of(s, m), "object": "model", "created": 0, "owned_by": "strata-tray",
-                     "loaded": alive and m == s.get("active")} for m in s.get("models") or []]
+            alive, data = engine.port_open(s["listen"], s["port"]), []
+            for m in [only] if only else s.get("models") or []:
+                data.append({"id": S.name_of(s, m), "object": "model", "created": 0, "owned_by": "strata-tray",
+                             "loaded": alive and m == s.get("active")})
+                ctx = S.resolve(s, m)[1]
+                if ctx:             # the names Strata uses: clients that find none guess the size
+                    data[-1].update(context_length=ctx, max_model_len=ctx)
+            if only:
+                return self._json(200, data[0])
             data.sort(key=lambda m: not m["loaded"])          # the loaded one first (some apps take the first)
             return self._json(200, {"object": "list", "data": data})
 
@@ -301,6 +326,7 @@ def make_handler(px):
             body = self._body()
             if body is None:
                 return
+            self.t0, self.first = time.monotonic(), None
             path = self.path.split("?")[0].rstrip("/")
             if not path.endswith("/completions"):
                 return self._pass(body)
@@ -317,10 +343,11 @@ def make_handler(px):
                     # Strata answers 404 to a name of its catalog that is not the loaded model: send the real name
                     req["model"] = S.strata_name(s, model) or req["model"]
                     body = dumps(req)
+            self.model = S.name_of(s, model or s.get("active") or "-")
             ok, msg = px.switcher.enter(model)
             if not ok:
-                return self._json(503, {"error": {"message": "could not load %s: %s" % (model, msg),
-                                                  "type": "model_switch_failed"}})
+                log("%s not served: %s" % (self.model, msg))
+                return self._json(503, {"error": {"message": "%s: %s" % (self.model, msg), "type": "model_not_loaded"}})
             try:
                 if not path.endswith("/chat/completions") or not isinstance(req, dict):
                     return self._pass(body)
@@ -345,12 +372,13 @@ def make_handler(px):
                 return self._stream(body, model)
             return self._whole(body, model)
 
-        def _note(self, mode, usage):
-            u = usage or {}
+        def _note(self, mode, usage, end=None):
+            u, now = usage or {}, time.monotonic()
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens")
-            log("%s: %d messages, %d turns restored, prompt %s tokens, reused %s"
-                % (mode, self.n_msgs, self.restored, u.get("prompt_tokens", "?"),
-                   cached if cached is not None else "?"))
+            log("%s %s: %d messages, %d turns restored, prompt %s tokens, reused %s, answer %s tokens, %.1f s%s, end %s"
+                % (mode, self.model, self.n_msgs, self.restored, u.get("prompt_tokens", "?"),
+                   cached if cached is not None else "?", u.get("completion_tokens", "?"), now - self.t0,
+                   " (first at %.1f s)" % (self.first - self.t0) if self.first else "", end or "?"))
 
         def _save(self, original, delivered):
             if self.prefix is not None:
@@ -381,10 +409,12 @@ def make_handler(px):
                                 for tc, a in zip(tcs, new[1:]):
                                     tc["function"]["arguments"] = a
                         self._save(original, {"content": msg.get("content") or "", "tool_calls": calls(tcs)})
-                    self._note("whole", d.get("usage"))
+                    self._note("whole", d.get("usage"), (d.get("choices") or [{}])[0].get("finish_reason"))
                     data = dumps(d)
                 except Exception as e:
                     log("answer passed untouched: %r" % e)
+            else:
+                self._note("whole", None, "HTTP %d" % r.status)
             extra = [("X-Strata-Tray-CJK", "fixed %d" % n)] if n else []
             self._send_head(r, [("Content-Length", str(len(data)))] + extra)
             self._out(data)
@@ -425,6 +455,7 @@ def make_handler(px):
                     raise r
                 return finish(unavailable(r))
             if r.status != 200:
+                self._note("stream", None, "HTTP %d" % r.status)
                 kind, data = reader.next(alive)
                 if kind == "error":
                     data = dumps(unavailable(data))
@@ -455,6 +486,7 @@ def make_handler(px):
             reasoning = ""
             usage = None
             complete = False    # a finish_reason or [DONE] came: the answer was not cut
+            end = None          # why it ended: stop, tool_calls, length...
             while True:
                 kind, line = reader.next(alive)
                 alive()         # also while lines do arrive but are held back
@@ -473,9 +505,13 @@ def make_handler(px):
                     self._out(line)
                     continue
                 if ev.get("error"):
+                    self._note("stream", usage, "error")
                     return finish(ev)
                 chs = ev.get("choices") or []
-                complete = complete or any(ch.get("finish_reason") for ch in chs)
+                end = next((ch["finish_reason"] for ch in chs if ch.get("finish_reason")), end)
+                complete = complete or bool(end)
+                if not self.first and any(set(ch.get("delta") or {}) - {"role"} for ch in chs):
+                    self.first = time.monotonic()
                 if ev.get("usage"):
                     usage = ev["usage"]
                 for ch in chs:
@@ -510,7 +546,7 @@ def make_handler(px):
                 else:
                     send(ev)
             if not complete:    # Strata died half-way: half a tool call must not reach the client as a good one
-                self._note("stream CUT", usage)
+                self._note("stream", usage, "CUT")
                 return finish(unavailable("Strata stopped in the middle of the answer"))
             # ---- end: fix what was held back and deliver it ----
             idx = sorted(tools)
@@ -525,7 +561,7 @@ def make_handler(px):
                 for i, a in zip(idx, new[1:]):
                     tools[i]["arguments"] = a
             self._save(original, {"content": sent + held, "tool_calls": pairs()})
-            self._note("stream", usage)
+            self._note("stream", usage, end)
             base = template or (finals[0] if finals else {"object": "chat.completion.chunk"})
 
             def chunk(delta):
@@ -559,7 +595,7 @@ def main():
     ap.add_argument("--target", default=None, help="host:port of Strata (default: from the settings)")
     o = ap.parse_args()
     s = S.load()
-    listen, port = o.listen or s["listen"], o.port or int(s["proxy_port"])
+    listen, port, build = o.listen or s["listen"], o.port or int(s["proxy_port"]), S.build()
     target = None
     if o.target:
         host, tport = o.target.rsplit(":", 1)
@@ -579,7 +615,10 @@ def main():
                 return
             log("cannot listen on %s:%d yet (%r); retrying in 15 s" % (listen, port, e))
             time.sleep(15)
-    log("proxy on %s:%d -> %s" % (listen, port, "%s:%s" % target if target else "the settings' Strata server"))
+    if not target:
+        S.write_json(PROXY_INFO, {"pid": os.getpid(), "build": build})
+    log("proxy %s on %s:%d -> %s" % (build, listen, port,
+                                     "%s:%s" % target if target else "the settings' Strata server"))
     print("strata-tray proxy on %s:%d" % (listen, port), flush=True)
     srv.serve_forever()
 

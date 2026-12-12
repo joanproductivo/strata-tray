@@ -24,6 +24,12 @@ every turn.
   format, RAM...); if it does not start, set it up with `strata launch`. Other families only offer the
   contexts you set up, because `strata launch` works out memory amounts for each one. A model that does not have
   the chosen context uses the nearest one it has.
+- **Stop means stopped**: after Stop no request starts the model; clients get an error that says so, until you press
+  Start (or open the app again, also after restarting the PC).
+- **If the model stops on its own** the app tells you, keeps what it said (`data\crash-<time>.log`, the last five)
+  and starts it again. If it happens twice in half an hour, the second time it only tells you, and the next request
+  for that model starts it. (If only Strata's engine fails and its server goes on, Strata loads it again by itself
+  with the next request: the app tells you.)
 - **Address and key at start**: the server listens where you choose (this PC, your LAN, a VPN address such as
   Tailscale) with your API key, passed to `strata serve` when it starts. Strata's files are not rewritten for that.
 - **Optional proxy** (recommended for agents), see below.
@@ -54,6 +60,15 @@ every turn.
    - the API key: keep the one Strata already has for those models (clients keep working) or make a new one.
      An address other computers can reach always gets a key.
 
+If other devices cannot connect, Windows Firewall may be blocking Python: in *Allow an app through Windows Firewall*
+allow the `pythonw.exe` that runs the proxy (without the proxy, the `python.exe` that runs Strata), only for the kind
+of network you use.
+
+**To update it**: quit it from its icon, replace the files (`git pull`, or unzip the new version over the old one;
+`data\` is not in the download) and open it again. The model keeps serving meanwhile. The proxy of the old version is
+replaced as soon as no request is in flight; after that, each conversation is read in full once. The Status window
+shows the versions.
+
 To remove it: quit it from its icon, run `install.cmd -Uninstall` (removes the shortcuts) and delete the folder. Its
 `data\` subfolder holds the settings, the API key and the logs.
 
@@ -83,16 +98,17 @@ The proxy sits in front of Strata and:
 - tells Strata at once when the client goes away, so the graphics card does not work for nobody; and if Strata
   stops half-way, the client gets an error, never half a tool call;
 - lists the models of the menu by name in `GET /v1/models`, and loads the one a request names (it waits for the requests
-  in flight, switches, and goes on). Any other model name is served by the loaded model;
+  in flight, switches, and goes on). Any other model name is served by the loaded model. The list, and
+  `GET /v1/models/<name>`, say the context of each model, so clients do not have to guess it;
 - optionally (off by default) fixes Chinese/Japanese/Korean words that the model slips into text in another
   language, asking the same model for the right word. That extra request makes Strata lose the conversation it
   had in memory, so it costs one re-read.
 
-Only `/v1/chat/completions` is processed (`/v1/completions` only for the model switch); other GET, POST, DELETE
-and OPTIONS requests are passed through unchanged. The proxy itself checks the app's API key for `/v1/models` and
-every POST and DELETE; Strata checks the rest. With no key (this PC only), web pages open in a browser cannot
-switch the model. Its log (`data\proxy.log`) has counters per request and, with the CJK fix on, the fragments it
-replaced.
+Only `/v1/chat/completions` is processed (`/v1/completions` only for the model switch); other GET, POST, DELETE and
+OPTIONS requests are passed through unchanged. The proxy itself checks the app's API key for `/v1/models` and every
+POST and DELETE; Strata checks the rest. With no key (this PC only), web pages open in a browser cannot switch the
+model. Its log (`data\proxy.log`) has one line per chat answer (model, tokens, how much was reused, seconds until it
+began and in all, counting a model switch, and why it ended) and, with the CJK fix on, the fragments it replaced.
 
 ## Settings
 
@@ -104,9 +120,9 @@ replaced.
 | Unload the model after | `idle_unload_s` |
 | If the thinking repeats itself | `reasoning_loop_recovery` |
 
-"Strata default" leaves the key as it is. Before the first change the app keeps a copy next to the config
-(`<config>.strata-tray.bak`). A value you set and later put back to "Strata default" stays as last written: restore
-the copy, or set the model up again with `strata launch`.
+They apply to every model of the menu. "Strata default" leaves the key as it is. Before the first change the app keeps
+a copy next to the config (`<config>.strata-tray.bak`). A value you set and later put back to "Strata default" stays
+as last written: restore the copy, or set the model up again with `strata launch`.
 
 Engine flags (`--ram-budget-mib`, `--vram-reserve`...) are not settings of this app: they depend on the model
 family and the hardware. Strata applies the `user_args` list of the run config on top of its own arguments, so
@@ -125,7 +141,7 @@ The Status window can change one line of your Strata installation for each of th
 - **RAM budget** (`strata_control\qwen4_family.py`). The Qwen4 engine takes `--ram-budget-mib`, how much RAM it may
   pin for the model, but `strata serve` leaves it out of its start. On a PC with little RAM (seen with 16 GB) the
   engine may then fail to start with "could not pin RAM". The fix lets the flag through; it does nothing unless the
-  run config has it, for example `"user_args": ["--ram-budget-mib", "5000"]`.
+  run config has it, for example `"user_args": ["--ram-budget-mib", "5000"]`. The Status window shows its value.
 
 For both:
 

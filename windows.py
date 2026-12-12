@@ -47,7 +47,8 @@ def fix(app, txt, buttons, name, on):
 
 def paint(app, txt, buttons):
     s = app.s = S.load()
-    L = []
+    L = ["%-10s %s %s, Strata %s" % (T("h_version"), system.NAME, S.VERSION,
+                                     S.strata_version(s.get("strata_cmd") or ""))]
     L.append("%-10s %s   %s" % (T("h_state"), T("state_" + app.state).upper(), app.detail))
     L.append("%-10s %s" % (T("h_model"), app.serving_what()))
     L.append("%-10s %s" % (T("h_clients"), system.client_url(s)))
@@ -63,6 +64,13 @@ def paint(app, txt, buttons):
         L.append("  " + T("config_untouched"))
     for k, have, want, ok in rows or []:
         L.append("  %s %s = %s%s" % ("OK  " if ok else "NEXT", k, have, "" if ok else "  ->  %s" % want))
+    cfg = S.read_config(path)
+    if cfg:
+        mib = S.ram_budget(cfg)
+        ignored = mib and str(cfg.get("arch") or "").startswith("qwen4") and \
+            fixes.status(s.get("strata_cmd") or "", "ram_budget") == "missing"
+        L.append("  %s: %s%s" % (T("fix_name_ram_budget"), mib + " MiB" if mib else T("strata_default"),
+                                 T("ram_ignored") if ignored else ""))
     L.append("")
     L.append(T("h_fixes"))
     for name, button in buttons.items():
@@ -85,6 +93,7 @@ def paint(app, txt, buttons):
         e, h, t, live = (m.get(k) or {} for k in ("engine", "hardware", "totals", "live"))
         L.append(T("h_engine_now"))
         L.append("  %-18s %s" % (T("m_context"), e.get("max_context")))
+        L.append("  %-18s %s" % (T("m_images"), T("yes") if str(e.get("images")) in ("1", "True") else T("no")))
         L.append("  %-18s %s" % (T("m_state"), live.get("state")))
         if h.get("gpu_mem_total"):
             gib = 2 ** 30

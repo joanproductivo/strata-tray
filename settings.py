@@ -1,6 +1,7 @@
 """Settings, API key and the models Strata has run configs for. Standard library only."""
-import glob, ipaddress, json, math, os, re, secrets, threading, time
+import glob, ipaddress, json, math, os, re, secrets, threading, time, zlib
 
+VERSION = "1.1.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("STRATA_TRAY_DATA") or os.path.join(HERE, "data")
 SETTINGS = os.path.join(DATA, "settings.json")
@@ -91,6 +92,15 @@ def load():
 
 def save(s):
     write_json(SETTINGS, s)
+
+
+def build():
+    """A fingerprint of the app's code on disk: it changes with any update, also one that keeps VERSION."""
+    crc = 0
+    for p in sorted(glob.glob(os.path.join(glob.escape(HERE), "*.py"))):
+        with open(p, "rb") as f:
+            crc = zlib.crc32(f.read(), crc)
+    return "%s-%08x" % (VERSION, crc)
 
 
 def needs_setup(s):
@@ -217,6 +227,13 @@ def strata_root(strata_cmd):
     return here if os.path.exists(os.path.join(here, "strata.py")) else os.path.dirname(here)
 
 
+def strata_version(strata_cmd):
+    try:
+        return _read(os.path.join(strata_root(strata_cmd), "VERSION")).strip()
+    except (OSError, ValueError):
+        return "?"
+
+
 # ---- models and contexts = Strata run configs ------------------------------------------------------------------
 # `strata launch` writes one run config per model and context (compact-128k.json, compact-256k.json). The app shows
 # them as two separate choices: the model ("compact") and the context (128K).
@@ -246,6 +263,12 @@ def config_context(cfg):
     """The context of a run config in tokens, or None if its arguments do not say it."""
     args = [str(a) for a in cfg.get("args") or []]
     return next((int(b) for a, b in zip(args, args[1:]) if a in CONTEXT_FLAGS and b.isdigit() and int(b)), None)
+
+
+def ram_budget(cfg):
+    """The --ram-budget-mib of a run config (the person's `user_args` win), or None."""
+    args = [str(a) for key in ("user_args", "args") for a in cfg.get(key) or []]
+    return next((b for a, b in zip(args, args[1:]) if a == "--ram-budget-mib"), None)
 
 
 def list_models(launch_dir):
