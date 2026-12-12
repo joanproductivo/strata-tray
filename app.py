@@ -1,0 +1,292 @@
+"""Strata Tray: start, stop and switch Strata models from the Windows notification area.
+
+Run without a console:  pythonw app.py      Shortcuts:  python app.py --shortcuts install [--desktop] | remove
+"""
+import os, sys, threading, time, tkinter as tk
+from tkinter import messagebox
+
+import engine
+import settings as S
+import system
+from i18n import T
+
+_MUTEX = None
+
+
+class App:
+    def __init__(self):
+        import pystray, icon
+        self.pystray, self.icon_mod = pystray, icon
+        self.s = S.load()
+        self.state, self.detail = "stopped", ""
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.at_login = system.has_shortcut("Startup")
+        self.tray = pystray.Icon("strata-tray", icon.draw("stopped"), system.NAME)
+        self.tray.menu = self.menu()
+        self._ka_stop = None
+        self._job = threading.Lock()            # held while a start, stop or switch of this tray runs
+        self.status_win = None
+
+    # ----- state ------------------------------------------------------------------------------------------------
+    def set(self, state, detail=""):
+        self.state, self.detail = state, detail
+        self.tray.icon = self.icon_mod.draw("loading" if state == "switching" else state)
+        self.tray.title = (system.NAME + ": %s%s" % (T("state_" + state), (" - " + detail) if detail else ""))[:127]
+        self.tray.menu = self.menu()
+
+    def watch(self):
+        """Background thread: keeps the state up to date."""
+        last_proxy = 0
+        while True:
+            try:
+                if self.state != "loading":
+                    self.s = S.load()
+                if time.time() - last_proxy > 15:
+                    last_proxy = time.time()
+                    if system.watch_proxy(self.s) == "relaunched":
+                        self.note(T("proxy_relaunched", port=self.s["proxy_port"]))
+                if self.state != "loading" and engine.SwitchLock.busy():
+                    self.set("switching", T("switch_by_app"))
+                    time.sleep(3)
+                    continue
+                what, m = engine.probe(self.s, 4)
+                live = (m or {}).get("live") or {}
+                if self._job.locked():
+                    pass                        # the job says its own state
+                elif what == "strata" and live.get("state") == "unloaded":
+                    self.set("idle", T("unloaded"))
+                elif what == "strata":
+                    tok = live.get("tok_s")
+                    self.set("serving", self.s.get("active", "") + ((", %.0f tok/s" % tok) if tok else "")
+                             + ("" if m else T("other_key")))
+                elif what == "other":
+                    self.set("stopped", T("port_other", port=self.s["port"]))
+                elif what == "closed" and self.state != "failed":
+                    self.set("stopped")
+            except Exception:
+                pass
+            time.sleep(5)
+
+    # ----- actions ----------------------------------------------------------------------------------------------
+    def run(self, f):
+        threading.Thread(target=f, daemon=True).start()
+
+    def note(self, text):
+        self.tray.notify(text, system.NAME)
+
+    def job(self, f):
+        """Runs a start, restart or switch in the background. Only one at a time: while one runs, another click does
+        nothing. Whatever happens, the menu does not stay in "loading"."""
+        def work():
+            if not self._job.acquire(blocking=False):
+                return
+            try:
+                engine.CANCEL.clear()
+                try:
+                    ok, msg = f()
+                except Exception as e:
+                    ok, msg = False, repr(e)
+                self.s = self._settings()
+                if engine.CANCEL.is_set():
+                    return                      # Stop was pressed: do_stop says how it ends
+                if ok is None:                  # nothing was started: watch() knows the state
+                    self.tray.menu = self.menu()
+                    return
+                self.set("serving" if ok else "failed", msg)
+            finally:
+                self._job.release()
+            if ok:
+                return self.note(T("serving_at", url=system.client_url(self.s), msg=msg))
+            others = engine.gpu_others()
+            self.note(T("start_failed", msg=msg) + ("\n" + T("gpu_others", names=", ".join(others)) if others else ""))
+        self.run(work)
+
+    def _settings(self):
+        try:
+            return S.load()
+        except OSError:
+            return self.s
+
+    def say(self, text):
+        self.set("loading", text)
+
+    def do_start(self):
+        self.say(T("preparing"))
+        return engine.start(S.load(), self.say)
+
+    def do_restart(self):
+        self.say(T("stopping"))
+        with engine.SwitchLock():
+            engine.stop(S.load())
+        return (False, T("cancelled")) if engine.CANCEL.is_set() else self.do_start()
+
+    def do_stop(self):
+        engine.CANCEL.set()                     # a job that is running gives up...
+        self.set("loading", T("stopping"))
+        with self._job:                         # ...and no other begins until this ends
+            try:
+                with engine.SwitchLock():
+                    busy = engine.stop(S.load())
+                names = ", ".join(engine.program_name(c) for _pid, c in busy)
+                text = T("port_busy", port=self.s["port"], who=names) if busy else T("stopped_note")
+                self.set("stopped")
+            except Exception as e:
+                text = T("stop_failed", msg=repr(e))
+                self.set("failed", text)
+        self.note(text)
+
+    def choose(self, pid):
+        return lambda *_: self.job(lambda: self.switch(pid)) if pid != self.s.get("active") else None
+
+    def switch(self, pid):
+        s = S.load()
+        if engine.probe(s)[0] in ("closed", "other"):
+            s["active"] = pid
+            S.save(s)
+            self.note(T("model_next_start", name=pid))
+            return None, ""
+        self.say(T("switching_to", name=pid))
+        return engine.switch_profile(pid, self.say)
+
+    def toggle_autostart(self, *_):
+        s = S.load()
+        s["autostart_engine"] = not s.get("autostart_engine")
+        S.save(s)
+        self.s = s
+        self.tray.menu = self.menu()
+
+    def toggle_login(self, *_):
+        system.shortcut("Startup", not self.at_login)
+        self.at_login = system.has_shortcut("Startup")
+        self.tray.menu = self.menu()
+
+    def autostart(self):
+        """When the tray opens: start the model if asked to and nothing serves yet. Waits for the address (a VPN
+        such as Tailscale comes up after the login)."""
+        if engine.probe(self.s)[0] in ("strata", "silent"):
+            return None, ""
+        self.set("loading", T("waiting_network"))
+        if not engine.wait_ip(self.s["listen"], 180):
+            return False, T("no_address", ip=self.s["listen"])
+        return self.do_start()
+
+    def restart_keepalive(self):
+        if self._ka_stop:
+            self._ka_stop.set()
+        self._ka_stop = threading.Event()
+        if int(self.s.get("keepalive_min") or 0) > 0:
+            threading.Thread(target=engine.keepalive, args=(self.s, self._ka_stop), daemon=True).start()
+
+    def copy(self, text, what):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.note(T("copied", what=what))
+
+    def open_engine_log(self):
+        log = S.read_config(S.config_path(self.s)).get("log")
+        if log and os.path.exists(log):
+            os.startfile(log)
+        else:
+            self.note(T("no_log"))
+
+    def open_window(self, which):
+        import windows, wizard
+        if which == "status":
+            windows.status_window(self)
+        elif which == "settings":
+            windows.settings_window(self)
+        else:
+            wizard.run(self.root, self.after_setup)
+
+    def after_setup(self, old, key_changed):
+        """After Setup or Settings saved. `old`: the settings before."""
+        self.s = S.load()
+        if any(old.get(k) != self.s.get(k) for k in ("proxy", "proxy_port", "listen", "api_key_file")):
+            system.close_proxies()              # the old address must not stay open; watch() starts the new one
+        self.restart_keepalive()
+        self.tray.menu = self.menu()
+        if key_changed and self.state in ("serving", "idle"):
+            self.note(T("key_restart"))
+
+    # ----- menu -------------------------------------------------------------------------------------------------
+    def menu(self):
+        I, M = self.pystray.MenuItem, self.pystray.Menu
+        serving = self.state in ("serving", "idle")
+        busy = self.state in ("loading", "switching")
+        ready = not S.needs_setup(self.s)
+        models = [I(pid, self.choose(pid), radio=True, enabled=not busy,
+                    checked=(lambda p: lambda item: self.s.get("active") == p)(pid))
+                  for pid in self.s.get("profiles") or []]
+        return M(
+            # pystray runs the default item on a click on the icon even when it is disabled
+            I(T("start"), lambda: self.job(self.do_start), enabled=ready and not serving and not busy,
+              default=ready and not serving and not busy),
+            I(T("stop"), lambda: self.run(self.do_stop), enabled=serving or self.state == "loading"),
+            I(T("restart"), lambda: self.job(self.do_restart), enabled=serving and not busy),
+            I(T("model"), M(*models) if models else M(I(T("no_models"), None, enabled=False))),
+            I(T("autostart_engine"), self.toggle_autostart, checked=lambda item: bool(self.s.get("autostart_engine"))),
+            I(T("open_at_login"), self.toggle_login, checked=lambda item: self.at_login),
+            M.SEPARATOR,
+            I(T("status_menu"), lambda: self.root.after(0, lambda: self.open_window("status"))),
+            I(T("settings_menu"), lambda: self.root.after(0, lambda: self.open_window("settings"))),
+            I(T("setup_menu"), lambda: self.root.after(0, lambda: self.open_window("wizard")), enabled=not busy),
+            M.SEPARATOR,
+            I(T("copy_url"), lambda: self.copy(system.client_url(self.s), "URL")),
+            I(T("copy_key"), lambda: self.copy(S.read_key(self.s), T("key"))),
+            I(T("open_log"), self.open_engine_log),
+            I(T("open_data"), lambda: os.startfile(S.DATA)),
+            M.SEPARATOR,
+            I(T("quit"), self.quit),
+        )
+
+    def quit(self):
+        self.tray.stop()
+        self.root.after(0, self.root.destroy)
+
+
+def already_open():
+    """One tray at a time: a named Windows mutex, released when the process ends."""
+    global _MUTEX
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    _MUTEX = k32.CreateMutexW(None, False, "Local\\StrataTray")
+    return ctypes.get_last_error() == 183           # ERROR_ALREADY_EXISTS
+
+
+def shortcuts(argv):
+    on = argv[0] == "install"
+    ok = system.shortcut("Programs", on)
+    if "--desktop" in argv or not on:
+        ok = system.shortcut("Desktop", on) and ok
+    if not on:
+        ok = system.shortcut("Startup", False) and ok
+    print(T("shortcuts_done") if ok else T("shortcuts_failed"))
+    return 0 if ok else 1
+
+
+def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "--shortcuts" and sys.argv[2] in ("install", "remove"):
+        return shortcuts(sys.argv[2:])
+    os.makedirs(S.DATA, exist_ok=True)
+    if already_open():
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showinfo(system.NAME, T("already_open"))
+        r.destroy()
+        return 0
+    app = App()
+    app.restart_keepalive()
+    threading.Thread(target=app.watch, daemon=True).start()
+    app.tray.run_detached()
+    if S.needs_setup(app.s):
+        app.root.after(300, lambda: app.open_window("wizard"))
+    elif app.s.get("autostart_engine"):
+        app.job(app.autostart)
+    app.root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

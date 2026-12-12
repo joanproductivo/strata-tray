@@ -1,0 +1,149 @@
+# Strata Tray
+
+Una pequeña app de bandeja para Windows que arranca, para y cambia los modelos locales de
+[Strata](https://github.com/Niko1221/Strata), y los sirve a otras apps y dispositivos como un endpoint compatible
+con OpenAI. Hecha para Qwen4-35B-A3B y modelos que funcionan como él, con un proxy opcional que evita que los
+agentes (asistentes de código, herramientas de automatización...) hagan que Strata relea la conversación entera
+en cada turno.
+
+*Read in English: [README.md](README.md)*
+
+> Strata Tray es un proyecto independiente. No forma parte de Strata ni lo respaldan sus autores. No incluye
+> Strata ni ningún modelo. El instalador solo instala dos paquetes de Python desde PyPI.
+
+## Qué hace
+
+- **Icono en la bandeja** con el estado (gris parado, naranja cargando, verde sirviendo, azul descargado, rojo
+  fallo) y un menú: Arrancar, Parar, Reiniciar, Modelo, Estado, Ajustes, Copiar la URL, Copiar la clave API.
+- **Menú de modelos**: los modelos que elijas en Configurar (de los que hayas preparado con `strata launch`). Si
+  hay un modelo sirviendo, al elegir otro se para el actual y se arranca el nuevo con la misma dirección, puerto y
+  clave; si no, queda elegido para el próximo Arrancar.
+- **Dirección y clave al arrancar**: el servidor escucha donde elijas (este PC, tu red, una dirección de VPN como
+  Tailscale) con tu clave API, que se pasan a `strata serve` al arrancar. Para eso no se reescriben ficheros de
+  Strata.
+- **Proxy opcional** (recomendado para agentes), ver abajo.
+- **Ajuste fino opcional** (tope del pensamiento, muestreo, descarga por inactividad...). Cada ajuste vale "Lo de
+  Strata" mientras no lo cambies; solo lo que pongas se escribe en la configuración de Strata.
+
+## Requisitos
+
+- Windows 10 u 11.
+- [Strata Terminal](https://github.com/Niko1221/Strata) (`strata.cmd`), con al menos un modelo preparado: ejecuta
+  `strata launch` una vez por modelo y tamaño de contexto (lo descarga, lo ajusta y lo sirve; ciérralo después).
+- Python 3.10 o posterior de [python.org](https://www.python.org/downloads/windows/), marcando "Add python.exe to
+  PATH". El Python de Microsoft Store no sirve: guarda una copia privada de AppData, y los accesos y ajustes
+  acabarían donde Windows y Strata no miran.
+
+## Instalar
+
+1. Descarga este repositorio (botón verde **Code** → Download ZIP, y descomprímelo) o haz `git clone`, en una
+   carpeta tuya, por ejemplo `Documentos\strata-tray` (no bajo `C:\` ni en `Archivos de programa`, donde otros
+   usuarios podrían cambiarla).
+2. Doble clic en `install.cmd`. Instala para tu usuario los dos paquetes de Python que necesita (`pystray`,
+   `pillow`) y añade **Strata Tray** al menú Inicio. `install.cmd -Desktop` añade también un acceso en el escritorio.
+3. Abre **Strata Tray** desde el menú Inicio. La primera vez abre **Configurar**:
+   - dónde está `strata.cmd` (lo encuentra solo si está en el PATH o en `%LOCALAPPDATA%\Strata`),
+   - qué modelos van en el menú,
+   - la dirección donde escuchar y el puerto,
+   - si se usa el proxy,
+   - la clave API: conservar la que Strata ya tiene para esos modelos (los clientes siguen funcionando) o crear
+     una nueva. Una dirección accesible desde otros equipos siempre lleva clave.
+
+Para quitarla: sal desde su icono, ejecuta `install.cmd -Uninstall` (quita los accesos) y borra la carpeta. Su
+subcarpeta `data\` guarda los ajustes, la clave API y los registros.
+
+## Conectar un cliente
+
+En el menú de la bandeja usa **Copiar la URL** y **Copiar la clave API**. Vale cualquier cliente compatible con
+OpenAI:
+
+```
+URL base:  http://<dirección>:<puerto>/v1    (el puerto del proxy si el proxy está activo)
+Clave API: la copiada (Authorization: Bearer ... o x-api-key)
+Modelo:    cualquier nombre; o un id de /v1/models para cambiar a ese modelo
+```
+
+## El proxy
+
+Strata solo reutiliza lo que ya leyó de una conversación si la petición siguiente continúa **exactamente** la
+conversación que tiene en memoria. Muchos agentes devuelven los turnos anteriores del asistente cambiados: sin el
+razonamiento, o con los argumentos de las herramientas reescritos en otro orden. Entonces Strata relee la
+conversación entera en cada turno (a 100K tokens puede ser casi un minuto).
+
+El proxy se pone delante de Strata y:
+
+- recuerda cada respuesta tal como la generó el motor y la repone en el historial antes de pasar la petición (el
+  cliente sigue viendo lo que recibió);
+- en las respuestas en streaming, manda un aviso de "sigo vivo" si el cliente lleva unos segundos sin recibir nada
+  (un prompt largo, una llamada a herramienta larga), para que no corte la conexión; mientras cambia de modelo no
+  manda nada;
+- avisa a Strata en cuanto el cliente se va, para que la gráfica no trabaje para nadie; y si Strata se para a
+  medias, el cliente recibe un error, nunca media llamada a una herramienta;
+- lista los modelos del menú en `GET /v1/models` y carga el que pida una petición (espera a las peticiones en
+  curso, cambia y sigue). Cualquier otro nombre lo atiende el modelo cargado;
+- opcionalmente (desactivado por defecto) corrige palabras chinas, japonesas o coreanas que el modelo cuela en
+  texto de otro idioma, preguntando al mismo modelo la palabra buena. Esa petición aparte hace que Strata pierda
+  la conversación que tenía en memoria, así que cuesta una relectura.
+
+Solo se trata `/v1/chat/completions` (`/v1/completions` solo para el cambio de modelo); las demás peticiones GET,
+POST, DELETE y OPTIONS pasan tal cual. El proxy comprueba él mismo la clave de la app para `/v1/models` y
+para todo POST o DELETE; lo demás lo comprueba Strata. Sin clave (solo este PC), las páginas web abiertas en un
+navegador no pueden cambiar de modelo. Su registro (`data\proxy.log`) tiene contadores por petición y, con la
+corrección CJK activada, los fragmentos que sustituyó.
+
+## Ajustes
+
+| Ajuste | Lo que escribe en la configuración de Strata |
+|---|---|
+| Tope del pensamiento | `reasoning_budget_tokens` (0 = sin tope) |
+| Esfuerzo de razonamiento (solo familia Qwen4) | `effort`, `thinking`, `ui_thinking_written` |
+| Temperatura, top_p, top_k | se mezclan en `sampling` (se conservan las demás claves) |
+| Descargar el modelo tras | `idle_unload_s` |
+| Si el pensamiento se repite | `reasoning_loop_recovery` |
+
+"Lo de Strata" deja la clave como esté. Antes del primer cambio la app guarda una copia junto a la configuración
+(`<config>.strata-tray.bak`). Un valor que pongas y luego devuelvas a "Lo de Strata" se queda como se escribió la
+última vez: restaura la copia, o vuelve a preparar el modelo con `strata launch`.
+
+Los flags del motor (`--ram-budget-mib`, `--vram-reserve`...) no son ajustes de esta app: dependen de la familia del
+modelo y del hardware. Strata aplica la lista `user_args` de la configuración encima de sus propios argumentos, así
+que ese es su sitio, por ejemplo `"user_args": ["--ram-budget-mib", "8000"]`.
+
+## Arreglo opcional para Qwen4 (ventana Estado)
+
+Con tope de pensamiento, cuando Strata corta el pensamiento lo cierra con una línea que acaba en `\n</think>\n\n`.
+La plantilla de chat de Qwen4 escribe los turnos anteriores como `<think>...</think>respuesta` sin esos saltos de
+línea, así que tras cada corte el turno siguiente no coincide y se relee toda la conversación. La pull request
+[#8562](https://github.com/Niko1221/Strata/pull/8562) de Strata cambia esa línea para Qwen4; hasta que una versión
+la incluya, la ventana Estado puede aplicar el mismo cambio a tu instalación de Strata (`serve\server.py`):
+
+- pregunta antes, guarda una copia (`server.py.strata-tray.orig`) y se quita con un clic;
+- si tu versión de Strata ya trae su propio arreglo, o ese código cambió, no hace nada;
+- `strata update` sustituye el fichero: vuelve a aplicarlo después de actualizar, y reinicia el modelo.
+
+También desde una consola: `python fixes.py status|apply|revert`. Quitarla devuelve la línea a la original de
+Strata: quita el arreglo y nada más.
+
+## Seguridad
+
+- La dirección por defecto es `127.0.0.1` (solo este PC). Las direcciones son IPv4. Para otros dispositivos mejor
+  una dirección de VPN (Tailscale) que `0.0.0.0`. La app no arranca un servidor accesible desde otros equipos sin
+  clave API.
+- La clave se guarda en `data\api-key.txt` y se pasa a Strata en una variable de entorno; no se escribe en los
+  registros. Tiene que ser una sola clave sin comas (Strata interpreta las comas y `none` de otra forma).
+- **Parar** termina el árbol de procesos que arrancó la app, un `strata launch` del mismo modelo, y un servidor de
+  Strata que escuche en el puerto del modelo. Otro programa en ese puerto no se toca: se avisa de cuál es.
+
+## Desarrollo
+
+```
+python -m unittest discover -s tests -t .
+```
+
+Las pruebas usan una carpeta de datos temporal y ficheros de Strata falsos; no necesitan Strata ni tarjeta gráfica.
+`STRATA_TRAY_DATA` elige otra carpeta de datos (las pruebas la usan), y el ajuste `api_key_file` de
+`data\settings.json` guarda la clave en otro fichero.
+
+## Licencia
+
+MIT. Strata y los modelos tienen sus propias licencias.

@@ -1,0 +1,199 @@
+import atexit, os, shutil, tempfile
+
+DATA = tempfile.mkdtemp(prefix="strata-tray-test-")       # never the app's own data folder
+atexit.register(shutil.rmtree, DATA, True)
+os.environ.setdefault("STRATA_TRAY_DATA", DATA)
+
+import http.server, json, socket, subprocess, sys, threading, time, unittest
+
+import engine
+import settings as S
+
+
+def text(p):
+    with open(p, encoding="utf-8") as f:
+        return f.read()
+
+
+def config(**extra):
+    d = tempfile.mkdtemp(dir=DATA)
+    p = os.path.join(d, "m-128k.json")
+    c = {"args": ["--max-context", "131072"], "model_name": "qwen4-35b-a3b-x", "arch": "qwen4exp_q4_lite",
+         "sampling": {"temperature": 1.0, "min_p": 0.05}, "ui_effort_base": {"effort": "high"}}
+    c.update(extra)
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(c, f)
+    return p
+
+
+class Engine(unittest.TestCase):
+    def test_nothing_set_writes_nothing(self):
+        p = config()
+        before = text(p)
+        self.assertEqual(engine.apply_config(dict(S.DEFAULTS), p), (False, ""))
+        self.assertEqual(text(p), before)
+        self.assertFalse(os.path.exists(p + ".strata-tray.bak"))
+        self.assertEqual(engine.check_config(dict(S.DEFAULTS), p), [])
+
+    def test_values_are_written_and_merged(self):
+        p = config()
+        s = dict(S.DEFAULTS, reasoning_budget=10000, top_k=20, loop_recovery=False, effort="off", idle_unload_s=0)
+        changed, _ = engine.apply_config(s, p)
+        self.assertTrue(changed)
+        c = json.loads(text(p))
+        self.assertEqual(c["reasoning_budget_tokens"], 10000)
+        self.assertEqual(c["sampling"], {"temperature": 1.0, "min_p": 0.05, "top_k": 20})
+        self.assertIs(c["reasoning_loop_recovery"], False)
+        self.assertEqual((c["effort"], c["thinking"], c["ui_thinking_written"]), ("off", "off", "off"))
+        self.assertEqual(c["ui_effort_base"], {"effort": "high"})          # setup's stamp is not touched
+        self.assertEqual(c["idle_unload_s"], 0)
+        self.assertTrue(os.path.exists(p + ".strata-tray.bak"))
+        self.assertTrue(all(ok for *_, ok in engine.check_config(s, p)))
+        self.assertEqual(engine.apply_config(s, p), (False, ""))           # second time: nothing to change
+
+    def test_effort_only_for_qwen4(self):
+        p = config(arch="ling_air")
+        s = dict(S.DEFAULTS, effort="high")
+        self.assertEqual(engine.apply_config(s, p), (False, ""))
+        self.assertNotIn("effort", json.loads(text(p)))
+
+    def test_bad_values_are_refused(self):
+        p = config()
+        before = text(p)
+        changed, msg = engine.apply_config(dict(S.DEFAULTS, top_k=100), p)
+        self.assertFalse(changed)
+        self.assertIn("top_k", msg)
+        self.assertEqual(text(p), before)
+
+    def test_root_and_reach(self):
+        d = tempfile.mkdtemp(dir=DATA)
+        os.makedirs(os.path.join(d, "bin"))
+        with open(os.path.join(d, "strata.py"), "w"):
+            pass
+        self.assertEqual(engine.strata_root(os.path.join(d, "bin", "strata.cmd")), d)
+        self.assertEqual(engine.reach("0.0.0.0"), "127.0.0.1")
+        self.assertEqual(engine.reach("100.64.1.2"), "100.64.1.2")
+
+    def test_strata_runs_its_python_without_cmd(self):
+        d = tempfile.mkdtemp(dir=DATA, prefix="R&D 100% ^x ")
+        os.makedirs(os.path.join(d, "bin"))
+        os.makedirs(os.path.join(d, "python"))
+        for f in ("strata.py", os.path.join("python", "python.exe")):
+            open(os.path.join(d, f), "w").close()
+        os.environ["PYTHONPATH"] = "elsewhere"
+        try:
+            cmd, env = engine.strata(os.path.join(d, "bin", "strata.cmd"), "serve", "--port", 8080)
+        finally:
+            del os.environ["PYTHONPATH"]
+        self.assertEqual(cmd, [os.path.join(d, "python", "python.exe"), os.path.join(d, "strata.py"), "serve",
+                               "--port", "8080"])
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertEqual((env["PYTHONNOUSERSITE"], env["PYTHONUTF8"]), ("1", "1"))
+
+    def test_created_identifies_a_process(self):
+        me = engine.created(os.getpid())
+        self.assertIsNotNone(me)
+        self.assertEqual(engine.created(os.getpid()), me)
+        p = subprocess.Popen([sys.executable, "-c", "pass"])
+        p.wait()
+        self.assertIsNone(engine.created(p.pid))
+
+    def test_is_strata_needs_more_than_the_word(self):
+        d = tempfile.mkdtemp(dir=DATA, prefix="Jos\u00e9 ")
+        os.makedirs(os.path.join(d, "bin"))
+        for f in ("strata.py", os.path.join("bin", "strata.cmd")):
+            open(os.path.join(d, f), "w").close()
+        cmd = os.path.join(d, "bin", "strata.cmd")
+        for line, want in ((r'"C:\py\python.exe"  "E:\S t\strata.py" serve --config x', True),
+                           (r'"C:\py\python.exe" "%s\serve\server.py"' % d, True),
+                           (r'python.exe C:\me\my-strata-notes\web.py', False),
+                           (r'"C:\py\python.exe" "C:\me\strata-tray\proxy.py"', False),
+                           (r'python.exe E:\s\strata.py launch', False), ("", False)):
+            self.assertIs(engine.is_strata(line, cmd), want, line)
+            if d not in line:
+                self.assertIs(engine.is_strata(line, ""), want, line)
+
+    def test_program_name(self):
+        self.assertEqual(engine.program_name(r'"C:\Program Files\node\node.exe" server.js'), "node.exe")
+        self.assertEqual(engine.program_name(r"C:\py\python.exe -m http.server"), "python.exe")
+        self.assertEqual(engine.program_name(""), "?")
+
+
+class Processes(unittest.TestCase):
+    """stop() and start() against a real process that is not Strata."""
+
+    def setUp(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        self.other = subprocess.Popen([sys.executable, "-c", "import socket, time; s = socket.socket(); "
+                                       "s.bind(('127.0.0.1', %d)); s.listen(); time.sleep(120)" % self.port])
+        t0 = time.time()
+        while not engine.port_open("127.0.0.1", self.port, 1) and time.time() - t0 < 20:
+            time.sleep(0.2)
+        self.s = dict(S.DEFAULTS, port=self.port)
+
+    def tearDown(self):
+        self.other.kill()
+        self.other.wait()
+
+    def test_listeners_sees_it(self):
+        self.assertIn(self.other.pid, [pid for pid, _cmd in engine.listeners(self.port)])
+
+    def test_stop_leaves_other_programs_alone(self):
+        S.write_json(engine.PIDFILE, {"pid": self.other.pid, "created": 1})    # a stale file with a reused PID
+        busy = engine.stop(self.s)
+        self.assertIsNone(self.other.poll())
+        self.assertEqual([pid for pid, _cmd in busy], [self.other.pid])
+        self.assertFalse(os.path.exists(engine.PIDFILE))
+
+    def test_probe_tells_strata_from_other_programs(self):
+        self.assertIn(engine.probe(self.s, 1)[0], ("silent", "other"))         # it listens and never answers
+        self.assertEqual(engine.probe(dict(self.s, port=1), 1), ("closed", None))
+
+        class H(http.server.BaseHTTPRequestHandler):
+            code, body = 200, b'{"live": {"state": "idle"}}'
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(self.code)
+                self.end_headers()
+                self.wfile.write(self.body)
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        s = dict(self.s, port=srv.server_port)
+        for code, body, want in ((200, H.body, "strata"), (401, b"", "strata"), (404, b"", "other"),
+                                 (200, b"<html>", "other"), (200, b"[]", "other")):
+            H.code, H.body = code, body
+            self.assertEqual(engine.probe(s)[0], want, (code, body))
+        srv.shutdown()
+        srv.server_close()
+
+    def test_stop_kills_what_it_started(self):
+        S.write_json(engine.PIDFILE, {"pid": self.other.pid, "created": engine.created(self.other.pid)})
+        self.assertEqual(engine.stop(self.s), [])
+        self.assertIsNotNone(self.other.wait(10))
+
+
+class Start(unittest.TestCase):
+    def setUp(self):
+        self.cfg = config()
+        self.cmd = os.path.join(tempfile.mkdtemp(dir=DATA), "strata.cmd")
+        open(self.cmd, "w").close()
+        d, name = os.path.split(self.cfg)
+        self.s = dict(S.DEFAULTS, strata_cmd=self.cmd, launch_dir=d, active=name[:-5], reasoning_budget=5)
+        S.write_key(self.s, "")
+
+    def test_no_key_beyond_this_pc_is_refused_before_anything_is_written(self):
+        for listen in ("0.0.0.0", "100.64.1.2", "192.168.1.5"):
+            before = text(self.cfg)
+            ok, msg = engine.start(dict(self.s, listen=listen))
+            self.assertFalse(ok)
+            self.assertEqual(msg, engine.T("no_key"))
+            self.assertEqual(text(self.cfg), before)
+
+    def test_bad_key_is_refused(self):
+        S.write_key(self.s, "a,b")
+        self.assertEqual(engine.start(self.s), (False, engine.T("bad_key")))
