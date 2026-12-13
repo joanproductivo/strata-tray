@@ -135,7 +135,7 @@ abajo: sin él, Strata deja fuera ese flag con Qwen4.
 
 ## Arreglos opcionales para Qwen4 (ventana Estado)
 
-La ventana Estado puede cambiar una línea de tu instalación de Strata por cada uno de estos:
+La ventana Estado puede cambiar tu instalación de Strata con cada uno de estos (una línea en los dos primeros):
 
 - **Cierre del pensamiento** (`serve\server.py`). Con tope de pensamiento, cuando Strata corta el pensamiento lo
   cierra con una línea que acaba en `\n</think>\n\n`. La plantilla de chat de Qwen4 escribe los turnos anteriores
@@ -147,8 +147,17 @@ La ventana Estado puede cambiar una línea de tu instalación de Strata por cada
   motor puede entonces no arrancar, con "could not pin RAM". El arreglo deja pasar el flag; no hace nada si la
   configuración no lo lleva, por ejemplo `"user_args": ["--ram-budget-mib", "5000"]`. La ventana
   Estado enseña su valor.
+- **Reutilizar la conversación** (`serve\server.py`, `serve\qwen4_dialect.py`, `serve\frontend.py`). El motor de Qwen4 solo
+  sigue una conversación si el texto nuevo empieza exactamente por los tokens que tiene en memoria. El cliente devuelve
+  la última respuesta como texto y Strata la vuelve a trocear. Si el modelo escribió una palabra en otros trozos, o el
+  cliente cambió el orden de los argumentos de una herramienta o quitó el pensamiento, no coinciden y se relee toda la
+  conversación (cerca de un minuto con 70.000 tokens en una RTX 3080 Ti). Con el arreglo, el servidor repone los tokens
+  del motor cuando la respuesta es la misma. Es la pull request [#9262](https://github.com/Niko1221/Strata/pull/9262) de
+  Strata, de pkailas (unas 430 líneas, sin incorporar cuando se escribió esto), en `patches\reuse.patch`. Strata escribe
+  entonces una línea `qwen4 reuse:` por petición en el registro del motor; si una respuesta volvió cambiada, esa línea
+  cita unas pocas palabras de ella.
 
-Para los dos:
+Para todos:
 
 - la app pregunta antes, guarda una copia (`<fichero>.strata-tray.orig`) y quita el arreglo con un clic;
 - si tu versión de Strata ya trae el suyo, o ese código cambió, no hace nada;
@@ -156,7 +165,7 @@ Para los dos:
   arranca un modelo, y avisa si no puede. Para que deje de hacerlo, quita el arreglo en la ventana Estado.
 
 También desde una consola: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert
-ram_budget`. Quitar un arreglo quita esas líneas y nada más.
+ram_budget` (el tercero es `reuse`). Quitar un arreglo quita esas líneas y nada más.
 
 ## Seguridad
 
@@ -180,4 +189,5 @@ Las pruebas usan una carpeta de datos temporal y ficheros de Strata falsos; no n
 
 ## Licencia
 
-MIT. Strata y los modelos tienen sus propias licencias.
+MIT. Strata y los modelos tienen sus propias licencias. `patches\reuse.patch` es código de los colaboradores de Strata,
+también MIT: su licencia está al principio del fichero.

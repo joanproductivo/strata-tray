@@ -1,7 +1,7 @@
 """Settings, API key and the models Strata has run configs for. Standard library only."""
 import glob, ipaddress, json, math, os, re, secrets, threading, time, zlib
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("STRATA_TRAY_DATA") or os.path.join(HERE, "data")
 SETTINGS = os.path.join(DATA, "settings.json")

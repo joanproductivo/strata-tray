@@ -131,3 +131,71 @@ class Fixes(unittest.TestCase):
         self.assertEqual(fixes.put_back(s), [("ram_budget", "unknown")])
         self.assertTrue(fixes.turn("ram_budget", False))
         self.assertEqual(S.load()["fixes"], [])
+
+
+class Reuse(unittest.TestCase):
+    """The fix that is a patch of three files (patches/reuse.patch), on made-up files with the lines it looks for."""
+
+    def files(self, nl="\n", extra=""):
+        cmd = tree()
+        self.root = os.path.dirname(os.path.dirname(cmd))
+        self.before = {}
+        for name, hunks in fixes.patch.load(fixes.REUSE):
+            lines = ["# top"]
+            for i, (_, old, _) in enumerate(hunks):
+                lines += ["# gap %d" % i] + old
+            self.before[name] = nl.join(lines + [extra, ""])
+            self.put(name, self.before[name])
+        return cmd
+
+    def put(self, name, text):
+        fixes._write(os.path.join(self.root, *name.split("/")), text)
+
+    def now(self):
+        return {n: fixes._read(os.path.join(self.root, *n.split("/"))) for n in self.before}
+
+    def test_apply_revert(self):
+        for nl in ("\n", "\r\n"):
+            cmd = self.files(nl)
+            self.assertEqual(fixes.status(cmd, "reuse"), "missing")
+            self.assertTrue(fixes.apply(cmd, "reuse"))
+            self.assertEqual(fixes.status(cmd, "reuse"), "applied")
+            self.assertFalse(fixes.apply(cmd, "reuse"))
+            now = self.now()
+            self.assertTrue(all(now[n] != self.before[n] for n in now))
+            self.assertIn(fixes.REUSE_MARK, now["serve/server.py"])
+            self.assertEqual("\n" in now["serve/server.py"].replace("\r\n", ""), nl == "\n")
+            self.assertTrue(fixes.revert(cmd, "reuse"))
+            self.assertEqual(self.now(), self.before)
+
+    def test_with_the_other_fix_in_the_same_file(self):
+        cmd = self.files(extra="    " + fixes.ORIGINAL)
+        self.assertTrue(fixes.apply(cmd, "wrap_up") and fixes.apply(cmd, "reuse"))
+        self.assertEqual([fixes.status(cmd, n) for n in ("wrap_up", "reuse")], ["applied"] * 2)
+        self.assertEqual(fixes._read(fixes.target(cmd, "reuse") + ".strata-tray.orig"), self.before["serve/server.py"])
+        self.assertTrue(fixes.revert(cmd, "wrap_up"))
+        self.assertEqual(fixes.status(cmd, "reuse"), "applied")
+        self.assertTrue(fixes.revert(cmd, "reuse"))
+        self.assertEqual(self.now(), self.before)
+
+    def test_cut_short_changed_or_upstream(self):
+        cmd = self.files()
+        first, hunks = fixes.patch.load(fixes.REUSE)[0]
+        self.put(first, fixes.patch.change(self.before[first], hunks))      # the app was closed after the first file
+        self.assertEqual(fixes.status(cmd, "reuse"), "missing")
+        self.assertTrue(fixes.apply(cmd, "reuse"))
+        self.assertEqual(fixes.status(cmd, "reuse"), "applied")
+        cmd = self.files()
+        self.put(first, "another = 1\n")                                    # its code changed: nothing is touched
+        self.assertEqual(fixes.status(cmd, "reuse"), "unknown")
+        self.assertFalse(fixes.apply(cmd, "reuse"))
+        self.assertEqual(self.now()["serve/server.py"], self.before["serve/server.py"])
+        cmd = self.files(extra='on = os.environ.get("STRATA_QWEN4_REUSE")')
+        self.assertEqual(fixes.status(cmd, "reuse"), "not_needed")
+        self.assertFalse(fixes.revert(cmd, "reuse"))
+        self.assertEqual(fixes.status(os.path.join(tempfile.mkdtemp(dir=DATA), "bin", "strata.cmd"), "reuse"), "absent")
+
+    def test_a_hunk_goes_to_the_nearest_place(self):
+        hunks = [(5, ["a", "b"], ["a", "x", "b"])]
+        self.assertEqual(fixes.patch.change("a\nb\n.\n.\na\nb\n", hunks), "a\nb\n.\n.\na\nx\nb\n")
+        self.assertIsNone(fixes.patch.change("a\n.\nb\n", hunks))

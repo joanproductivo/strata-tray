@@ -17,7 +17,7 @@ def status_window(app):
         return
     w = app.status_win = tk.Toplevel(app.root)
     w.title(system.NAME + " - " + T("status_title"))
-    w.geometry("660x640")
+    w.geometry("860x700")
     txt = tk.Text(w, wrap="word", font=("Consolas", 9), bg="#111418", fg="#dde3ea", borderwidth=0)
     txt.pack(fill="both", expand=True, padx=8, pady=8)
     bar = tk.Frame(w)

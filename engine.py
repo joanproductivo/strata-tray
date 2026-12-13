@@ -438,6 +438,8 @@ def start(s, say=lambda text: None):
                               "--port", int(s["port"]), "--ready-file", READY)
             if key:
                 env["STRATA_API_KEY"] = key
+            if "reuse" in s["fixes"]:
+                env[fixes.REUSE_ENV] = "1"
             try:
                 with open(LAST_START, "w", encoding="utf-8", errors="replace") as out:
                     p = subprocess.Popen(cmd, creationflags=NO_WINDOW | NEW_GROUP, env=env,

@@ -131,7 +131,7 @@ below: without it Strata leaves that flag out for Qwen4.
 
 ## Optional fixes for Qwen4 (Status window)
 
-The Status window can change one line of your Strata installation for each of these:
+The Status window can change your Strata installation for each of these (one line for the first two):
 
 - **Thinking wrap-up** (`serve\server.py`). With a thinking budget, when Strata cuts the thinking it closes it with a
   line ending in `\n</think>\n\n`. Qwen4's chat template writes past turns as `<think>...</think>answer` without
@@ -142,16 +142,24 @@ The Status window can change one line of your Strata installation for each of th
   pin for the model, but `strata serve` leaves it out of its start. On a PC with little RAM (seen with 16 GB) the
   engine may then fail to start with "could not pin RAM". The fix lets the flag through; it does nothing unless the
   run config has it, for example `"user_args": ["--ram-budget-mib", "5000"]`. The Status window shows its value.
+- **Conversation reuse** (`serve\server.py`, `serve\qwen4_dialect.py`, `serve\frontend.py`). The Qwen4 engine goes on with
+  a conversation only if the new prompt starts with exactly the tokens it holds. The client sends the last answer back
+  as text and Strata splits it into tokens again. If the model wrote a word in other pieces, or the client reordered the
+  arguments of a tool or dropped the thinking, they differ and the whole conversation is read again (about a minute at
+  70,000 tokens on an RTX 3080 Ti). With the fix the server puts the engine's own tokens back when the answer is the
+  same. It is Strata's pull request [#9262](https://github.com/Niko1221/Strata/pull/9262) by pkailas (about 430 lines,
+  not merged when this was written), in `patches\reuse.patch`. Strata then writes one `qwen4 reuse:` line per request in
+  the engine's log; when an answer came back changed, that line quotes a few words of it.
 
-For both:
+For all of them:
 
 - the app asks first, keeps a copy (`<file>.strata-tray.orig`) and removes the fix with one click;
 - if your Strata version already has its own, or that code changed, it does nothing;
 - `strata update` brings a new version without them: the app puts the fixes you applied with it back the next time it starts a
   model, and says so if it cannot. Remove a fix in the Status window to stop that.
 
-Also from a console: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert ram_budget`.
-Removing a fix takes out those lines and nothing else.
+Also from a console: `python fixes.py status`, `python fixes.py apply wrap_up`, `python fixes.py revert ram_budget`
+(the third one is `reuse`). Removing a fix takes out those lines and nothing else.
 
 ## Security
 
@@ -174,4 +182,5 @@ The tests use a temporary data folder and fake Strata files; they need neither S
 
 ## License
 
-MIT. Strata and the models have their own licenses.
+MIT. Strata and the models have their own licenses. `patches\reuse.patch` is code of Strata's contributors, also MIT: its
+license is at the top of the file.

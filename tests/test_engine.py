@@ -275,14 +275,14 @@ class Start(unittest.TestCase):
         """`python strata.py serve` is a script that says it is ready and keeps its command line."""
         root = os.path.dirname(self.cmd)
         with open(os.path.join(root, "strata.py"), "w", encoding="utf-8") as f:
-            f.write("import sys, time\nif sys.argv[1] == 'serve':\n"
-                    "    open(sys.argv[sys.argv.index('--ready-file') + 1], 'w').write(' '.join(sys.argv))\n"
+            f.write("import os, sys, time\nif sys.argv[1] == 'serve':\n"
+                    "    open(sys.argv[sys.argv.index('--ready-file') + 1], 'w').write(' '.join(sys.argv + [os.environ.get('STRATA_QWEN4_REUSE', '-')]))\n"
                     "    time.sleep(60)\n")
         os.makedirs(os.path.join(root, "strata_control"))
         family = os.path.join(root, "strata_control", "qwen4_family.py")
         with open(family, "w", encoding="utf-8") as f:
             f.write(fixes.ANCHOR + "\n")
-        s = dict(self.s, context=262144, fixes=["ram_budget", "wrap_up"], retries=1, port=1)
+        s = dict(self.s, context=262144, fixes=["ram_budget", "wrap_up", "reuse"], retries=1, port=1)
         engine.CANCEL.clear()
         engine.set_stopped(False)
         with mock.patch.dict(os.environ, STRATA_PYTHON=sys.executable), warnings.catch_warnings():
@@ -293,6 +293,7 @@ class Start(unittest.TestCase):
                 line = f.read()
             engine.stop(s)
         self.assertIn("m-256k.json", line)
+        self.assertTrue(line.endswith(" 1"), line)                      # the switch of the reuse fix
         self.assertIn(engine.T("fix_name_wrap_up"), msg)                # no server.py there: it says so
         self.assertNotIn(engine.T("fix_name_ram_budget"), msg)
         self.assertIn(fixes.ADDED, text(family))

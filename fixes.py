@@ -1,4 +1,4 @@
-"""Optional local fixes for Strata (both for Qwen4-family models). Each one changes one line of one file of Strata:
+"""Optional local fixes for Strata (all for Qwen4-family models). The first two change one line of one file of Strata:
 
 wrap_up     When a request hits the thinking budget (reasoning_budget_tokens), Strata closes the thinking with
             "...answer.\\n</think>\\n\\n". The Qwen4 chat template writes past turns as "<think>R</think>C" with no
@@ -9,17 +9,24 @@ ram_budget  The Qwen4 engine takes `--ram-budget-mib` (how much RAM it may pin f
             leaves it out because it is not in its list of flags. On a PC with little RAM the engine may then not
             start ("could not pin RAM"). The fix adds it to that list; it does nothing without the flag in the run
             config ("user_args").
+reuse       The Qwen4 engine continues a conversation only if the new prompt starts with the very tokens it holds. The
+            server gets the last answer back as text and splits it into tokens again: when the model wrote a word in
+            other pieces, or the client reordered or dropped something, they differ and the whole conversation is read
+            again. The fix is Strata's pull request #9262 (not merged when this was written), in patches/reuse.patch:
+            the server puts the engine's own tokens back when the answer is the same. It is switched on by
+            STRATA_QWEN4_REUSE=1, which engine.start sets while the fix is chosen.
 
 Strata's own updates bring a new version without them. The app puts back the fixes that were applied with it (the "fixes"
 setting) the next time it starts a model.
 
-Usage: python fixes.py [status | apply NAME | revert NAME]       NAME: wrap_up or ram_budget
+Usage: python fixes.py [status | apply NAME | revert NAME]       NAME: wrap_up, ram_budget or reuse
 """
 import os, shutil, sys
 
+import patch
 import settings as S
 
-NAMES = ("wrap_up", "ram_budget")
+NAMES = ("wrap_up", "ram_budget", "reuse")
 
 # ---- wrap_up
 ORIGINAL = 'text = (getattr(parser, "wrap_up", None) or REASONING_WRAP_UP.replace(THINK_END, self.think_end)) + opener + (force or "")'
@@ -38,10 +45,15 @@ ANCHOR = 'STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1'
 ADDED = 'STRATA_SERVE_FLAGS["--ram-budget-mib"] = 1'
 ADDED_WHY = "# strata-tray fix: without this line `strata serve` leaves out --ram-budget-mib"
 
+# ---- reuse
+REUSE = os.path.join(S.HERE, "patches", "reuse.patch")
+REUSE_ENV = "STRATA_QWEN4_REUSE"                                   # its switch, also in Strata's own version
+REUSE_MARK = "# strata-tray fix: Niko1221/Strata pull request #9262"
+
 
 def target(strata_cmd, name):
-    """The file of Strata that the fix changes."""
-    where = ("serve", "server.py") if name == "wrap_up" else ("strata_control", "qwen4_family.py")
+    """The file of Strata that the fix changes (reuse: the main one of three)."""
+    where = ("strata_control", "qwen4_family.py") if name == "ram_budget" else ("serve", "server.py")
     return os.path.join(S.strata_root(strata_cmd), *where)
 
 
@@ -57,6 +69,23 @@ def _write(path, text):
     os.replace(tmp, path)
 
 
+def _keep(path):
+    """Keeps Strata's own file, as it was before the first fix."""
+    if not os.path.exists(path + ".strata-tray.orig"):
+        shutil.copy2(path, path + ".strata-tray.orig")
+
+
+def _reuse_files(strata_cmd):
+    """[(path, text, text without the fix, text with it)] of its files; the last two are None when they cannot be
+    made: without it if the file does not have it, with it if it has it already, both if its code changed."""
+    out = []
+    for name, hunks in patch.load(REUSE):
+        p = os.path.join(S.strata_root(strata_cmd), *name.split("/"))
+        t = _read(p) if os.path.exists(p) else ""
+        out.append((p, t, patch.change(t, hunks, back=True), patch.change(t, hunks)))
+    return out
+
+
 def status(strata_cmd, name):
     """"applied", "missing" (can be applied), "not_needed" (Strata has its own), "unknown" (the code changed:
     nothing is touched) or "absent" (the file is not there)."""
@@ -64,6 +93,13 @@ def status(strata_cmd, name):
     if not os.path.exists(p):
         return "absent"
     t = _read(p)
+    if name == "reuse":
+        if REUSE_ENV in t and REUSE_MARK not in t:
+            return "not_needed"
+        files = _reuse_files(strata_cmd)
+        if any(old is None and new is None for _, _, old, new in files):
+            return "unknown"
+        return "applied" if all(old is not None for _, _, old, _ in files) else "missing"
     lines = [line.strip() for line in t.splitlines()]
     if name == "wrap_up":
         if SIGNATURE in t:
@@ -81,6 +117,12 @@ def status(strata_cmd, name):
 def apply(strata_cmd, name):
     if status(strata_cmd, name) != "missing":
         return False
+    if name == "reuse":
+        for p, _, _, new in _reuse_files(strata_cmd):
+            if new is not None:                 # (None: a try that was cut short had already changed it)
+                _keep(p)
+                _write(p, new)
+        return True
     p = target(strata_cmd, name)
     t = _read(p)
     nl = "\r\n" if "\r\n" in t else "\n"
@@ -89,7 +131,7 @@ def apply(strata_cmd, name):
     i = next(n for n, line in enumerate(lines) if line.strip() == old)
     indent = lines[i][:len(lines[i]) - len(lines[i].lstrip())]
     new = PATCHED if name == "wrap_up" else [ANCHOR, ADDED_WHY, ADDED]
-    shutil.copy2(p, p + ".strata-tray.orig")
+    _keep(p)
     lines[i:i + 1] = [indent + line for line in new]
     _write(p, nl.join(lines))
     return True
@@ -125,6 +167,10 @@ def revert(strata_cmd, name):
     """Takes the fix out and nothing else. Strata's own lines are never touched."""
     if status(strata_cmd, name) != "applied":
         return False
+    if name == "reuse":
+        for p, _, old, _ in reversed(_reuse_files(strata_cmd)):
+            _write(p, old)
+        return True
     p = target(strata_cmd, name)
     t = _read(p)
     nl = "\r\n" if "\r\n" in t else "\n"
