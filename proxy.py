@@ -12,7 +12,7 @@ Also:
     is served by the loaded model. The list says the context of each model, and /v1/models/<name> gives one.
   * After Stop in the tray no request starts the model: they get a 503 that says so, until Start.
   * In a streamed answer, a ": keep-alive" comment goes out whenever nothing else has for a few seconds (a long
-    prompt, a long tool call that is held back), so clients do not drop the connection.
+    prompt, a long tool call held back by `fix_cjk`), so clients do not drop the connection.
   * When the client goes away, the connection to Strata is cut, so it does not generate for nobody.
   * Optional (`fix_cjk`): replaces Chinese/Japanese/Korean words that the model slips into text in another
     language, asking the same model for the right word. Off by default: that extra request makes Strata lose the
@@ -481,6 +481,7 @@ def make_handler(px):
             held = ""           # content held back since the first CJK character
             template = None     # a real chunk, to build ours
             tools = {}          # index -> {"id", "type", "name", "arguments"}
+            live = not self.fix # with nothing to correct, tool calls go out as they are written, like the text
             finals = []         # chunks with finish_reason or usage: they go last
             held_others = []    # chunks that arrive while holding back (in order)
             reasoning = ""
@@ -520,9 +521,11 @@ def make_handler(px):
                 if not chs or chs[0].get("finish_reason") or ev.get("usage"):
                     for ch in chs:          # the last chunk can still carry text or tool calls: taken apart
                         d = ch.get("delta") or {}
-                        if d.get("content"):
+                        if live:            # ... or left there: it goes out with the chunk
+                            sent += d.get("content") or ""
+                        elif d.get("content"):
                             held += d.pop("content")
-                        for tc in d.pop("tool_calls", None) or []:
+                        for tc in (d.get("tool_calls") if live else d.pop("tool_calls", None)) or []:
                             add_call(tools, tc)
                     finals.append(ev)
                     continue
@@ -531,6 +534,10 @@ def make_handler(px):
                 if d.get("tool_calls"):
                     for tc in d["tool_calls"]:
                         add_call(tools, tc)
+                    if live:
+                        sent += d.get("content") or ""
+                        send(ev)
+                        continue
                     rest = {k: v for k, v in d.items() if k != "tool_calls"}
                     if not rest.get("content"):
                         continue
@@ -545,7 +552,7 @@ def make_handler(px):
                     held_others.append(ev)
                 else:
                     send(ev)
-            if not complete:    # Strata died half-way: half a tool call must not reach the client as a good one
+            if not complete:    # Strata died half-way: the client gets an error, so it does not run half a tool call
                 self._note("stream", usage, "CUT")
                 return finish(unavailable("Strata stopped in the middle of the answer"))
             # ---- end: fix what was held back and deliver it ----
@@ -572,7 +579,7 @@ def make_handler(px):
                 send(chunk({"content": held}))
             for ev in held_others:
                 send(ev)
-            if idx:
+            if idx and not live:
                 send(chunk({"tool_calls": [
                     {"index": i, "id": tools[i].get("id"), "type": tools[i].get("type", "function"),
                      "function": {"name": tools[i].get("name"), "arguments": tools[i]["arguments"]}} for i in idx]}))

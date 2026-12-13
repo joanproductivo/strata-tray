@@ -96,7 +96,7 @@ The proxy sits in front of Strata and:
 - in streamed answers, sends a keep-alive comment when the client has had nothing for a few seconds (a long
   prompt, a long tool call), so it does not drop the connection; while it switches models it sends nothing;
 - tells Strata at once when the client goes away, so the graphics card does not work for nobody; and if Strata
-  stops half-way, the client gets an error, never half a tool call;
+  stops half-way, the client gets an error instead of a tool call that looks finished;
 - lists the models of the menu by name in `GET /v1/models`, and loads the one a request names (it waits for the requests
   in flight, switches, and goes on). Any other model name is served by the loaded model. The list, and
   `GET /v1/models/<name>`, say the context of each model, so clients do not have to guess it;

@@ -286,18 +286,49 @@ class Http(unittest.TestCase):
             sock.close()
             self.assertTrue(self.cut.wait(4), (path, answer))
 
-    def test_a_cut_answer_is_an_error_not_half_a_tool_call(self):
-        self.answer = [TOOL]
-        _, body = self.stream()
-        self.assertNotIn(b"tool_calls", body)
-        self.assertIn(b"upstream_unavailable", body)
-        self.assertEqual(len(self.px.memory.d), 0)
-        self.answer = [TOOL, event({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}),
-                       event(finish_reason="tool_calls"), DONE]
-        _, body = self.stream()
-        self.assertIn(json.dumps('{"a": 1}').encode(), body)
-        self.assertNotIn(b"error", body)
-        self.assertGreater(len(self.px.memory.d), 0)
+    def fixing(self):
+        S.save(dict(self.s, fix_cjk=True))
+
+    @staticmethod
+    def arguments(body):
+        """What a client puts together from the pieces of the stream."""
+        evs = [json.loads(x[6:]) for x in body.decode("utf-8").split("\n\n") if x.startswith("data: {")]
+        return "".join(tc["function"].get("arguments") or "" for ev in evs for ch in ev.get("choices") or []
+                       for tc in (ch.get("delta") or {}).get("tool_calls") or [])
+
+    def test_a_cut_answer_is_an_error(self):
+        for fix in (False, True):
+            if fix:
+                self.fixing()
+            self.px.memory.d.clear()
+            self.answer = [TOOL]
+            _, body = self.stream()
+            self.assertEqual(b"tool_calls" in body, not fix)
+            self.assertIn(b"upstream_unavailable", body)
+            self.assertNotIn(b'"finish_reason": "tool_calls"', body)
+            self.assertEqual(len(self.px.memory.d), 0)
+            self.answer = [TOOL, event({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}),
+                           event(finish_reason="tool_calls"), DONE]
+            _, body = self.stream()
+            self.assertEqual(self.arguments(body), '{"a": 1}')
+            self.assertNotIn(b"error", body)
+            self.assertEqual([r["tool_calls"] for r in self.px.memory.d.values()], [[("f", '{"a": 1}')]])
+
+    def test_a_tool_call_goes_out_as_it_is_written(self):
+        self.answer = [TOOL, 3, event({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}),
+                       event({"content": "end"}, finish_reason="tool_calls"), DONE]
+        sock, got, t = self.open("POST", "/v1/chat/completions", self.chat_body(stream=True)), b"", time.monotonic()
+        while b'{\\"a\\": ' not in got:
+            got += sock.recv(65536)
+        self.assertLess(time.monotonic() - t, 2)
+        while True:
+            part = sock.recv(65536)
+            if not part:
+                break
+            got += part
+        self.assertEqual(self.arguments(got.partition(b"\r\n\r\n")[2]), '{"a": 1}')
+        self.assertEqual(got.count(b'"end"'), 1)
+        self.assertEqual([r["content"] for r in self.px.memory.d.values()], ["end"])
 
     def test_errors_of_strata_pass(self):
         self.status, self.answer = 400, [b'{"error": {"message": "no"}}']
@@ -306,11 +337,12 @@ class Http(unittest.TestCase):
         self.status, self.answer = 200, [TOOL, b'data: {"error": {"message": "engine died"}}\n\n', DONE]
         _, body = self.stream()
         self.assertIn(b"engine died", body)
-        self.assertNotIn(b"tool_calls", body)
+        self.assertNotIn(b"finish_reason\": \"", body)
 
     def test_keep_alive_while_a_tool_call_is_held_back(self):
         def more(text):
             return event({"tool_calls": [{"index": 0, "function": {"arguments": text}}]})
+        self.fixing()
         self.answer = [TOOL] + [0.1, more("1")] * 8 + [more("}"), event(finish_reason="tool_calls"), DONE]
         with unittest.mock.patch.object(proxy, "BEAT_S", 0.3):
             _, body = self.stream()

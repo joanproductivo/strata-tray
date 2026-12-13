@@ -99,7 +99,7 @@ El proxy se pone delante de Strata y:
   (un prompt largo, una llamada a herramienta larga), para que no corte la conexión; mientras cambia de modelo no
   manda nada;
 - avisa a Strata en cuanto el cliente se va, para que la gráfica no trabaje para nadie; y si Strata se para a
-  medias, el cliente recibe un error, nunca media llamada a una herramienta;
+  medias, el cliente recibe un error y no una llamada a herramienta que parezca terminada;
 - lista los modelos del menú por su nombre en `GET /v1/models` y carga el que pida una petición (espera a las
   peticiones en curso, cambia y sigue). Cualquier otro nombre lo atiende el modelo cargado. La lista, y
   `GET /v1/models/<nombre>`, dicen el contexto de cada modelo, para que los clientes no tengan que suponerlo;
